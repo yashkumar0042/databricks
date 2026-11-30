@@ -1,780 +1,503 @@
-# **Databricks OPTIMIZE – File Compaction Practical Lab**
+# Databricks OPTIMIZE
 
-## **1. What is OPTIMIZE in Databricks?**
+**Delta Lake training guide and practical notebook | 1 million records**
 
-`OPTIMIZE` is a Delta Lake maintenance command that rewrites data files to improve their physical layout and reduce the small-file problem.
+## 1. What is OPTIMIZE?
 
-When a Delta table receives frequent inserts, updates, streaming data or incremental loads, it can accumulate many small Parquet files.
+OPTIMIZE is a Delta Lake maintenance command that rewrites data files to improve physical layout and reduce the small-file problem. Frequent inserts, updates, streaming and incremental loads can create many small Parquet files. Discovering, opening and scheduling reads of these files adds overhead. Plain OPTIMIZE performs bin packing: it combines eligible small files into fewer, larger files without changing logical business data.
 
-Reading thousands of small files creates additional overhead for Spark, including file discovery, file opening, metadata processing and task scheduling.
+![Figure 1. File compaction before and after.](optimize_assets/01_compaction.png)
 
-`OPTIMIZE` combines eligible small files into fewer, larger files using a process called **bin packing**.&#x20;
+| Parameter | Before OPTIMIZE | After OPTIMIZE |
+|---|---|---|
+| Record count | 1,000,000 | 1,000,000 |
+| Active files | Many | Fewer if compaction occurs |
+| Average file size | Small | Larger |
+| Schema and values | Same | Same |
+| File reading overhead | Higher | Generally lower |
+| Delta version | Existing | New version if files are rewritten |
 
-[image](https://www.google.com/s2/favicons?domain=https://docs.databricks.com\&sz=32)
+## 2. Hands-on lab setup
 
-Databricks on AWS+1
+Create an e-commerce orders Delta table with 10 batches of 100,000 rows. Use Python as the notebook default language, attach supported Databricks compute, and ensure permission to create tables in the current schema. No packages are required. The lab uses spark.sql() and avoids SparkContext and restricted session-level settings, which is helpful for Free Edition/serverless. Table-level settings or predictive optimization controls may still be restricted.
 
+**Important:** Sample outputs and visual file counts, sizes and elapsed times are illustrative, not actual Databricks results. Row counts and sums are deterministic. Run each Python cell separately in sequence. Import the companion .py notebook through Workspace → Import → Upload, or copy the code cells below. A fresh unique table name avoids overwriting existing data. If ingestion fails partway, restart at cell 1 to avoid duplicate data.
 
+![Figure 2. Lab workflow.](optimize_assets/02_workflow.png)
 
-### **OPTIMIZE architecture – Before and after**
+# 3. Cell-by-cell practical demonstration
 
-Many small Parquet files are rewritten into fewer, larger Parquet files. The logical data remains unchanged.
+## Cell 1: Initialize the environment
 
-### **What does OPTIMIZE change?**
+```python
+from uuid import uuid4
+from time import perf_counter
 
-| Parameter             | Before OPTIMIZE  | After OPTIMIZE                     |
-| --------------------- | ---------------- | ---------------------------------- |
-| Number of records     | 1,000,000        | 1,000,000                          |
-| Number of files       | Many             | Fewer                              |
-| Average file size     | Small            | Larger                             |
-| Table schema          | Same             | Same                               |
-| Data values           | Same             | Same                               |
-| File-reading overhead | Higher           | Generally lower                    |
-| Delta table version   | Existing version | New version if files are rewritten |
-
-**OPTIMIZE changes how data is physically stored, not the actual business data.**
-
-# **2. Hands-on Databricks notebook**
-
-In this practical demonstration, we will simulate an e-commerce application that inserts order data into a Delta table in multiple batches.
-
-Total records
-
-# **1,000,000**
-
-Incremental batches
-
-# **10**
-
-Records per batch
-
-# **100,000**
-
-Storage format
-
-# **Delta Lake**
-
-### **Notebook execution workflow**
-
-**1**
-
-**Create Delta table**
-
-Disable automatic compaction where supported
-
-**2**
-
-**Insert 1 million records**
-
-Generate small files through 10 separate writes
-
-**3**
-
-**Inspect table before OPTIMIZE**
-
-File count, size, records and query performance
-
-**4**
-
-**Execute OPTIMIZE**
-
-Rewrite small files into larger files
-
-**5**
-
-**Inspect table after OPTIMIZE**
-
-Compare file count, size and query performance
-
-**6**
-
-**Validate data and history**
-
-Confirm that records remain unchanged
-
-### **Prerequisites**
-
-- Databricks Free Edition or a regular Databricks workspace.
-- Create a new notebook and select **Python** as the default language.
-- Connect to serverless compute or compatible Databricks compute.
-- Ensure that you have permission to create tables in your current schema.
-- No additional Python packages are required.
-
-The notebook uses `spark.sql()` to execute SQL commands and Python to capture the before-and-after metrics. It avoids SparkContext and restricted Spark session configurations, making it suitable for Free Edition serverless compute.&#x20;
-
-[image](https://www.google.com/s2/favicons?domain=https://docs.databricks.com\&sz=32)
-
-Databricks on AWS+1
-
-
-
-**Note:** The sample outputs below are illustrative, not results from a live Databricks execution. Record counts are deterministic, but file counts, storage sizes and execution times depend on your environment.
-
-## **3. Download the ready-to-execute Databricks notebook**
-
-**Databricks OPTIMIZE Practical Lab**
-
-Python notebook · 12 practical steps · 1 million records · SQL commands · Output explanations
-
-&#x20; Download Databricks Notebook
-
-To import the notebook, go to **Workspace → Import → Upload the downloaded .py file → Import → Connect to compute → Run cells individually.**
-
-The notebook automatically creates a uniquely named table so that you do not accidentally overwrite existing data.
-
-# **4. Cell-by-cell practical demonstration**
-
-## **Cell 1: Initialize the environment**
-
-```
-from uuid import uuid4from time import perf_counterctx = spark.sql("""    SELECT current_catalog() AS catalog_name,           current_schema() AS schema_name""").first()catalog, schema = ctx.catalog_name, ctx.schema_namename = "optimize_orders_demo_" + uuid4().hex[:8]def quote_identifier(value):    return "`" + value.replace("`", "``") + "`"TABLE = ".".join(    quote_identifier(x)    for x in (catalog, schema, name))BATCH_SIZE = 100_000BATCHES = 10print("Table:", TABLE)print("Planned rows:", BATCH_SIZE * BATCHES)
+ctx = spark.sql("""
+    SELECT current_catalog() AS catalog_name,
+           current_schema() AS schema_name
+""").first()
+catalog, schema = ctx.catalog_name, ctx.schema_name
+name = "optimize_orders_demo_" + uuid4().hex[:8]
+def quote_identifier(value):
+    return "`" + value.replace("`", "``") + "`"
+TABLE = ".".join(quote_identifier(x) for x in (catalog, schema, name))
+BATCH_SIZE, BATCHES = 100_000, 10
+print("Table:", TABLE)
+print("Planned rows:", BATCH_SIZE * BATCHES)
 ```
 
-**Sample output:**
+**Expected / sample output**
 
-```
+```text
 Table: `workspace`.`default`.`optimize_orders_demo_a12b34cd`
 Planned rows: 1000000
 ```
 
-**Explanation:** We are going to create 10 lakh records in 10 separate batches. Multiple write transactions help us simulate the small-file problem encountered in real-time production applications.
+**Explanation:** Discover the current catalog and schema, build a unique fully qualified table name, and configure 10 append batches. The actual name varies.
 
-## **Cell 2: Create a Delta table**
+## Cell 2: Create a Delta table
 
+```python
+spark.sql(f"""
+CREATE TABLE {TABLE} (
+  order_id BIGINT, customer_id BIGINT, amount BIGINT,
+  status STRING, payload STRING
+) USING DELTA
+TBLPROPERTIES (
+  'delta.autoOptimize.optimizeWrite' = 'false',
+  'delta.autoOptimize.autoCompact' = 'false'
+)
+""").collect()
+try:
+    spark.sql(f"ALTER TABLE {TABLE} DISABLE PREDICTIVE OPTIMIZATION").collect()
+    print("Predictive optimization disabled for lab table.")
+except Exception as exc:
+    print("Predictive optimization could not be disabled:", str(exc)[:350])
+print("Table created:", TABLE)
+display(spark.sql(f"DESCRIBE DETAIL {TABLE}").select("format", "numFiles", "sizeInBytes", "partitionColumns"))
 ```
-spark.sql(f"""CREATE TABLE {TABLE} (    order_id BIGINT,    customer_id BIGINT,    amount BIGINT,    status STRING,    payload STRING)USING DELTATBLPROPERTIES (    'delta.autoOptimize.optimizeWrite' = 'false',    'delta.autoOptimize.autoCompact' = 'false')""").collect()try:    spark.sql(f"""        ALTER TABLE {TABLE}        DISABLE PREDICTIVE OPTIMIZATION    """).collect()    print("Predictive optimization disabled.")except Exception as e:    print("Could not disable predictive optimization:", str(e)[:350])display(    spark.sql(f"DESCRIBE DETAIL {TABLE}")    .select("format", "numFiles",            "sizeInBytes", "partitionColumns")
-```
 
-**Expected output:**
+**Expected / sample output**
 
 | format | numFiles | sizeInBytes | partitionColumns |
-| ------ | -------- | ----------- | ---------------- |
-| delta  | 0        | 0           | []               |
+|---|---:|---:|---|
+| delta | 0 | 0 | [] |
 
-### **Why disable automatic optimization?**
+**Explanation:** Create an unpartitioned managed Delta table. The optimized-write property controls write-time layout, autoCompact controls post-write compaction, and predictive optimization automates maintenance. We disable these where permitted only to expose small files in the lab; keep them enabled where appropriate in production. If the predictive optimization setting is unsupported, the notebook continues.
 
-| Property                | Purpose                                                   |
-| ----------------------- | --------------------------------------------------------- |
-| `optimizeWrite`         | Optimizes file creation during writes.                    |
-| `autoCompact`           | Automatically combines eligible small files after writes. |
-| Predictive optimization | Automatically performs table maintenance operations.      |
+## Cell 3: Insert one million rows in ten batches
 
-We disable these features where supported because we deliberately want to generate small files for this demonstration. In production, disabling them is generally unnecessary.&#x20;
-
-[image](https://www.google.com/s2/favicons?domain=https://docs.databricks.com\&sz=32)
-
-Databricks on AWS+1
-
-
-
-## **Cell 3: Insert 1 million records in multiple batches**
-
-```
-assert spark.sql(    f"SELECT COUNT(*) AS n FROM {TABLE}").first().n == 0, "Table already contains data."for i in range(BATCHES):    start = i * BATCH_SIZE    end = (i + 1) * BATCH_SIZE    spark.sql(f"""        INSERT INTO {TABLE}        SELECT            id AS order_id,            pmod(id, 10000) AS customer_id,            100 + pmod(id, 1000) AS amount,            CASE pmod(id, 3)                WHEN 0 THEN 'PLACED'                WHEN 1 THEN 'SHIPPED'                ELSE 'DELIVERED'            END AS status,            sha2(CAST(id AS STRING), 256) AS payload        FROM range({start}, {end}, 1, 2)    """).collect()    print(        f"Batch {i+1}/{BATCHES}: "        f"IDs {start} to {end-1} inserted"    )
+```python
+assert spark.sql(f"SELECT COUNT(*) AS n FROM {TABLE}").first().n == 0, "Table not empty; restart at cell 1 to avoid duplicate data."
+for i in range(BATCHES):
+    start, end = i * BATCH_SIZE, (i + 1) * BATCH_SIZE
+    spark.sql(f"""
+    INSERT INTO {TABLE}
+    SELECT id, pmod(id, 10000), 100 + pmod(id, 1000),
+      CASE pmod(id, 3) WHEN 0 THEN 'PLACED' WHEN 1 THEN 'SHIPPED' ELSE 'DELIVERED' END,
+      sha2(CAST(id AS STRING), 256)
+    FROM range({start}, {end}, 1, 2)
+    """).collect()
+    print(f"Batch {i+1}/{BATCHES}: IDs {start} to {end-1} inserted")
 ```
 
-**Expected output:**
+**Expected / sample output**
 
-```
+```text
 Batch 1/10: IDs 0 to 99999 inserted
 Batch 2/10: IDs 100000 to 199999 inserted
-Batch 3/10: IDs 200000 to 299999 inserted
-Batch 4/10: IDs 300000 to 399999 inserted
-Batch 5/10: IDs 400000 to 499999 inserted
-Batch 6/10: IDs 500000 to 599999 inserted
-Batch 7/10: IDs 600000 to 699999 inserted
-Batch 8/10: IDs 700000 to 799999 inserted
-Batch 9/10: IDs 800000 to 899999 inserted
+...
 Batch 10/10: IDs 900000 to 999999 inserted
 ```
 
-### **Explanation**
+**Explanation:** Each INSERT is a separate transaction. range(start, end, step, numPartitions) requests two input partitions per batch, not a guaranteed two output files. The SHA-256 payload avoids an unrealistically tiny highly compressible dataset. Ten writes may yield 20 files, but runtime write behavior determines the actual count.
 
-The syntax of `range()` is:
+![Figure 3. Incremental batch ingestion.](optimize_assets/03_ingestion.png)
 
-```
-range(start, end, step, numPartitions)
-```
+## Cell 4: Verify rows and capture baseline
 
-We are requesting two source partitions per batch. Assuming each partition produces one output file, ten batches could generate 20 Parquet files. Actual file counts may differ because Databricks can adjust write partitioning.
-
-The SHA-256 payload creates additional data volume and avoids generating an unrealistically small, highly compressible dataset.
-
-### **How incremental ingestion creates small files**
-
-## **Cell 4: Verify the records and table metadata**
-
-```
-display(spark.sql(f"""    SELECT order_id, customer_id, amount, status    FROM {TABLE}    ORDER BY order_id    LIMIT 5"""))
-```
-
-**Expected output:**
-
-| order_id | customer_id | amount | status    |
-| -------- | ----------- | ------ | --------- |
-| 0        | 0           | 100    | PLACED    |
-| 1        | 1           | 101    | SHIPPED   |
-| 2        | 2           | 102    | DELIVERED |
-| 3        | 3           | 103    | PLACED    |
-| 4        | 4           | 104    | SHIPPED   |
-
-Capture the record count and business metrics:
-
-```
-validation_sql = f"""    SELECT        COUNT(*) AS row_count,        COUNT(DISTINCT order_id) AS distinct_ids,        SUM(amount) AS total_amount,        MIN(order_id) AS min_id,        MAX(order_id) AS max_id    FROM {TABLE}"""rows_before = spark.sql(validation_sql).first()display(spark.createDataFrame([rows_before]))
+```python
+display(spark.sql(f"SELECT order_id, customer_id, amount, status FROM {TABLE} ORDER BY order_id LIMIT 5"))
+validation_sql = f"""
+SELECT COUNT(*) AS row_count, COUNT(DISTINCT order_id) AS distinct_ids,
+       SUM(amount) AS total_amount, MIN(order_id) AS min_id, MAX(order_id) AS max_id
+FROM {TABLE}
+"""
+rows_before = spark.sql(validation_sql).first()
+display(spark.createDataFrame([rows_before]))
+def table_stats():
+    return spark.sql(f"DESCRIBE DETAIL {TABLE}").select("numFiles", "sizeInBytes").first().asDict()
+before = table_stats()
+print("Active files before:", before["numFiles"])
+print("Active size (MiB):", round(before["sizeInBytes"] / 1024**2, 2))
+if before["numFiles"] <= 1:
+    print("WARNING: Automatic optimization or the writer already compacted this table. See troubleshooting below.")
 ```
 
-**Expected output:**
+**Expected / sample output**
 
-| Metric       | Value       |
-| ------------ | ----------- |
-| row_count    | 1,000,000   |
-| distinct_ids | 1,000,000   |
+| order_id | customer_id | amount | status |
+|---:|---:|---:|---|
+| 0 | 0 | 100 | PLACED |
+| 1 | 1 | 101 | SHIPPED |
+| 2 | 2 | 102 | DELIVERED |
+| 3 | 3 | 103 | PLACED |
+| 4 | 4 | 104 | SHIPPED |
+
+| Metric | Value |
+|---|---:|
+| row_count | 1,000,000 |
+| distinct_ids | 1,000,000 |
 | total_amount | 599,500,000 |
-| min_id       | 0           |
-| max_id       | 999,999     |
+| min_id | 0 |
+| max_id | 999,999 |
 
-Now capture the physical table information:
-
-```
-def table_stats():    return (        spark.sql(f"DESCRIBE DETAIL {TABLE}")        .select("numFiles", "sizeInBytes")        .first()        .asDict()    )before = table_stats()print("Active files:", before["numFiles"])print(    "Active size (MiB):",    round(before["sizeInBytes"] / 1024**2, 2))
-```
-
-**Sample output:**
-
-```
-Active files: 20
+```text
+Active files before: 20
 Active size (MiB): 48.0
 ```
 
-### **Understanding DESCRIBE DETAIL**
+**Explanation:** DESCRIBE DETAIL exposes active file count and active data size, not the total storage occupied by historical files. Save these metrics and business aggregates to compare after optimization.
 
-`DESCRIBE DETAIL` returns information about the physical and logical metadata of the Delta table, including its active data file count, size and partition columns.&#x20;
+## Cell 5: Show actual Parquet file inventory
 
-[image](https://www.google.com/s2/favicons?domain=https://docs.databricks.com\&sz=32)
-
-Databricks on AWS
-
-
-
-At this stage, our example has 20 active files containing 1 million records.
-
-## **Cell 5: View the actual Parquet files before OPTIMIZE**
-
-This is one of the most important cells for a live training demonstration.
-
-Databricks provides a hidden `_metadata` column through which we can inspect the physical files associated with records.&#x20;
-
-[image](https://www.google.com/s2/favicons?domain=https://docs.databricks.com\&sz=32)
-
-Databricks on AWS
-
-
-
-```
-def file_inventory():    return spark.sql(f"""        SELECT            _metadata.file_path AS file_path,            COUNT(*) AS rows_in_file,            MAX(_metadata.file_size)                AS file_bytes,            ROUND(                MAX(_metadata.file_size) / 1048576.0,                2            ) AS file_mib        FROM {TABLE}        GROUP BY _metadata.file_path        ORDER BY file_path    """)display(file_inventory())
+```python
+def file_inventory():
+    return spark.sql(f"""
+      SELECT _metadata.file_path AS file_path,
+             COUNT(*) AS rows_in_file,
+             MAX(_metadata.file_size) AS file_bytes,
+             ROUND(MAX(_metadata.file_size) / 1048576.0, 2) AS file_mib
+      FROM {TABLE}
+      GROUP BY _metadata.file_path ORDER BY file_path
+    """)
+display(file_inventory())
 ```
 
-**Sample output (file paths shortened):**
+**Expected / sample output**
 
-| Parquet file           | Rows in file  | Size (MiB) |
-| ---------------------- | ------------- | ---------- |
-| part-00000-abc.parquet | 50,000        | 2.40       |
-| part-00001-def.parquet | 50,000        | 2.40       |
-| part-00000-ghi.parquet | 50,000        | 2.40       |
-| part-00001-jkl.parquet | 50,000        | 2.40       |
-| part-00000-mno.parquet | 50,000        | 2.40       |
-| ...                    | ...           | ...        |
-| **Total: 20 files**    | **1,000,000** | **48.00**  |
+| File (shortened) | Rows | MiB |
+|---|---:|---:|
+| part-00000-abc.parquet | 50,000 | 2.40 |
+| part-00001-def.parquet | 50,000 | 2.40 |
+| part-00000-ghi.parquet | 50,000 | 2.40 |
+| part-00001-jkl.parquet | 50,000 | 2.40 |
+| ... | ... | ... |
+| Total: 20 files | 1,000,000 | 48.00 |
 
-### **Physical file distribution before OPTIMIZE**
+**Explanation:** The hidden _metadata column supplies physical file paths and file sizes. Grouping by file path shows how many records each active file contains. This provides direct evidence of the small-file problem.
 
-Illustrative file sizes in MiB
+![Figure 4. Example physical file distribution.](optimize_assets/04_inventory.png)
 
-Active files
+## Cell 6: Run a business query before OPTIMIZE
 
-# **20**
-
-Average file size
-
-# **2.4 MiB**
-
-**Explanation:** Even though we have only one Delta table, its data is physically distributed across multiple Parquet files.
-
-This is the situation that `OPTIMIZE` attempts to improve.
-
-## **Cell 6: Execute a business query before OPTIMIZE**
-
-Find all the orders having an amount greater than or equal to 900.
-
-```
-query = f"""    SELECT        COUNT(*) AS orders,        SUM(amount) AS total_amount    FROM {TABLE}    WHERE amount >= 900"""def run_query():    start_time = perf_counter()    result = spark.sql(query).collect()    elapsed = perf_counter() - start_time    print(f"Elapsed seconds: {elapsed:.3f}")    display(spark.createDataFrame(result))    return result, elapsedresult_before, seconds_before = run_query()
+```python
+query = f"SELECT COUNT(*) AS orders, SUM(amount) AS total_amount FROM {TABLE} WHERE amount >= 900"
+def run_query():
+    t = perf_counter()
+    result = spark.sql(query).collect()
+    elapsed = perf_counter() - t
+    print(f"Elapsed seconds: {elapsed:.3f}")
+    display(spark.createDataFrame(result))
+    return result, elapsed
+result_before, seconds_before = run_query()
 ```
 
-**Expected query output:**
+**Expected / sample output**
 
-| orders  | total_amount |
-| ------- | ------------ |
-| 200,000 | 199,900,000  |
+| orders | total_amount |
+|---:|---:|
+| 200,000 | 199,900,000 |
 
-**Illustrative execution time:**
-
-```
+```text
 Elapsed seconds: 4.200
 ```
 
-Spark must process the relevant files to calculate the result.
+**Explanation:** Filter orders with amount >= 900, count qualifying rows and sum amounts. The result is deterministic; the elapsed time is not. A single timing can be affected by cache and compute startup.
 
-With many small files, some of the execution overhead comes from discovering, opening and reading those files.
+## Cell 7: Execute OPTIMIZE
 
-## **Cell 7: Execute OPTIMIZE**
-
-This is the main command of the practical demonstration.
-
-### **SQL syntax**
-
-```
-OPTIMIZE table_name;
+```python
+optimize_result = spark.sql(f"OPTIMIZE {TABLE}")
+display(optimize_result)
 ```
 
-### **Execute in the Python notebook**
+**Expected / sample output**
 
-```
-optimize_result = spark.sql(f"""    OPTIMIZE {TABLE}""")display(optimize_result)
-```
+| Simplified nested metric | Example |
+|---|---:|
+| numFilesAdded | 2 |
+| numFilesRemoved | 20 |
+| Average removed file size | 2.4 MiB |
+| Average added file size | 22.5 MiB |
+| Partitions optimized | 1 |
 
-**Sample output (simplified from the nested metrics):**
+**Explanation:** The basic SQL syntax is OPTIMIZE table_name. Delta identifies eligible small files, reads their records, writes new larger Parquet files, and commits add/remove actions. Expand the metrics field in the result grid. Removed files leave the current snapshot but are not immediately physically deleted.
 
-| Metric                         | Value    |
-| ------------------------------ | -------- |
-| numFilesAdded                  | 2        |
-| numFilesRemoved                | 20       |
-| Average removed file size      | 2.4 MiB  |
-| Average added file size        | 22.5 MiB |
-| Number of partitions optimized | 1        |
+![Figure 5. Internal compaction workflow.](optimize_assets/05_internals.png)
 
-The actual output contains nested file statistics. Expand the `metrics` field in the Databricks result grid to inspect them.
+## Cell 8: Verify file count after OPTIMIZE
 
-### **What happened internally?**
-
-Delta Lake does not simply append the bytes of multiple Parquet files together. It reads the selected data and writes new, larger Parquet files, then commits the file changes to the transaction log.
-
-Old files are removed from the current logical snapshot but are not immediately physically deleted.
-
-## **Cell 8: Verify file count after OPTIMIZE**
-
-```
-after = table_stats()print("Active files after:", after["numFiles"])print(    "Active size (MiB):",    round(after["sizeInBytes"] / 1024**2, 2))display(file_inventory())
+```python
+after = table_stats()
+print("Active files after:", after["numFiles"])
+print("Active size (MiB):", round(after["sizeInBytes"] / 1024**2, 2))
+display(file_inventory())
 ```
 
-**Sample output:**
+**Expected / sample output**
 
-```
+```text
 Active files after: 2
 Active size (MiB): 45.0
 ```
 
-| Parquet file               | Rows in file  | Size (MiB) |
-| -------------------------- | ------------- | ---------- |
-| part-00000-opt-xyz.parquet | 500,000       | 22.50      |
-| part-00001-opt-pqr.parquet | 500,000       | 22.50      |
-| **Total: 2 files**         | **1,000,000** | **45.00**  |
+| File (shortened) | Rows | MiB |
+|---|---:|---:|
+| part-00000-opt-xyz.parquet | 500,000 | 22.50 |
+| part-00001-opt-pqr.parquet | 500,000 | 22.50 |
+| Total: 2 files | 1,000,000 | 45.00 |
 
-### **Visible difference after OPTIMIZE**
+**Explanation:** New file names and larger average sizes demonstrate physical rewriting. Actual output files may have unequal row counts because bin packing targets file size, not record count. Active size can increase or decrease.
 
-Before — 20 small files
+![Figure 6. Visible before/after comparison.](optimize_assets/06_after.png)
 
-**OPTIMIZE**
+## Cell 9: Repeat query and validate data
 
-After — 2 larger files
-
-**Parquet file 1**
-
-# **22.5 MiB**
-
-500,000 records\*
-
-**Parquet file 2**
-
-# **22.5 MiB**
-
-500,000 records\*
-
-File count reduction
-
-# **90%**
-
-Records lost
-
-# **0**
-
-\*Illustrative distribution. OPTIMIZE balances file sizes rather than guaranteeing equal row counts.
-
-## **Cell 9: Execute the same query after OPTIMIZE**
-
-```
-result_after, seconds_after = run_query()rows_after = spark.sql(validation_sql).first()display(spark.createDataFrame([rows_after]))assert rows_before == rows_afterassert result_before == result_afterassert rows_after.row_count == BATCH_SIZE * BATCHESprint("PASS: Validation metrics and query results match.")
+```python
+result_after, seconds_after = run_query()
+rows_after = spark.sql(validation_sql).first()
+display(spark.createDataFrame([rows_after]))
+assert rows_before == rows_after, "Validation metrics differ!"
+assert result_before == result_after, "Business query result differs!"
+assert rows_after.row_count == BATCH_SIZE * BATCHES
+print("PASS: row count, distinct IDs, total amount, ID range and business query results match.")
 ```
 
-**Expected output:**
+**Expected / sample output**
 
-| orders  | total_amount |
-| ------- | ------------ |
-| 200,000 | 199,900,000  |
+| orders | total_amount |
+|---:|---:|
+| 200,000 | 199,900,000 |
 
-```
+```text
 Elapsed seconds: 1.800
-PASS: Validation metrics and query results match.
+PASS: row count, distinct IDs, total amount, ID range and business query results match.
 ```
 
-The execution time shown is an example, not a guaranteed performance improvement.
+**Explanation:** The business query and validation metrics must match. These checks demonstrate consistency of the selected metrics, not exhaustive row-by-row equality. Fewer files can reduce file overhead, but a speedup is not guaranteed. Plain OPTIMIZE does not guarantee business-key-based data skipping.
 
-### **Why can performance improve?**
+## Cell 10: Generate comparison and chart-ready data
 
-Spark now has fewer files to discover and open. This can reduce file-reading overhead.
+```python
+def avg_mib(s):
+    return round(s["sizeInBytes"] / max(s["numFiles"], 1)
+                 / 1024**2, 3)
 
-However, the number of records processed may remain the same. Plain `OPTIMIZE` does not automatically introduce business-key-based data skipping.
+comparison = spark.createDataFrame([
+    ("Before", before["numFiles"],
+     round(before["sizeInBytes"] / 1024**2, 3),
+     avg_mib(before), rows_before.row_count,
+     round(seconds_before, 3)),
+    ("After", after["numFiles"],
+     round(after["sizeInBytes"] / 1024**2, 3),
+     avg_mib(after), rows_after.row_count,
+     round(seconds_after, 3))
+], ["stage", "active_files", "active_mib", "average_file_mib",
+    "row_count", "query_seconds"])
 
-## **Cell 10: Generate before-and-after comparison**
-
-```
-def avg_mib(s):    return round(        s["sizeInBytes"]        / max(s["numFiles"], 1)        / 1024**2,        3    )comparison = spark.createDataFrame([    (        "Before",        before["numFiles"],        round(before["sizeInBytes"] / 1024**2, 3),        avg_mib(before),        rows_before.row_count,        round(seconds_before, 3)    ),    (        "After",        after["numFiles"],        round(after["sizeInBytes"] / 1024**2, 3),        avg_mib(after),        rows_after.row_count,        round(seconds_after, 3)    )], [    "stage",    "active_files",
-```
-
-**Sample output:**
-
-| Metric               | Before    | After     |
-| -------------------- | --------- | --------- |
-| Total records        | 1,000,000 | 1,000,000 |
-| Active Parquet files | 20        | 2         |
-| Active table size    | 48 MiB    | 45 MiB    |
-| Average file size    | 2.4 MiB   | 22.5 MiB  |
-| Query execution time | 4.2 sec   | 1.8 sec   |
-
-### **Number of Parquet files**
-
-Before OPTIMIZE
-
-**20 files**
-
-After OPTIMIZE
-
-**2 files**
-
-### **Average Parquet file size**
-
-Before OPTIMIZE
-
-**2.4 MiB**
-
-After OPTIMIZE
-
-**22.5 MiB**
-
-### **Query execution time**
-
-Before OPTIMIZE
-
-**4.2 seconds**
-
-After OPTIMIZE
-
-**1.8 seconds**
-
-Illustrative results. Your notebook generates the comparison using actual runtime metrics.
-
-### **How to create this visualization inside Databricks**
-
-In the output of `display(comparison)`, click the option to add a visualization. Select Bar Chart, configure the X-axis as `stage` and the Y-axis as `active_files`.
-
-You can create similar charts for `average_file_mib` and `query_seconds`.
-
-For more reliable performance analysis on serverless compute, click **See performance** below the query cell and inspect scan and I/O metrics in the query profile.&#x20;
-
-[image](https://www.google.com/s2/favicons?domain=https://docs.databricks.com\&sz=32)
-
-Databricks on AWS+1
-
-
-
-## **Cell 11: Verify OPTIMIZE using DESCRIBE HISTORY**
-
-```
-display(    spark.sql(f"DESCRIBE HISTORY {TABLE}")    .selectExpr(        "version",        "timestamp",        "operation",        "operationMetrics['numRemovedFiles'] AS files_removed",        "operationMetrics['numAddedFiles'] AS files_added",        "operationMetrics['numOutputRows'] AS output_rows"    ))
+display(comparison)
+if before["numFiles"]:
+    reduction = 100 * (before["numFiles"] - after["numFiles"])
+    print(f"File count reduction: {reduction / before['numFiles']:.2f}%")
 ```
 
-**Sample output:**
+**Expected / sample output**
 
-| Version | Operation          | Files removed | Files added | Output rows |
-| ------- | ------------------ | ------------- | ----------- | ----------- |
-| 12      | OPTIMIZE           | 20            | 2           | null        |
-| 11      | WRITE              | null          | null        | 100,000     |
-| 10      | WRITE              | null          | null        | 100,000     |
-| 9       | WRITE              | null          | null        | 100,000     |
-| ...     | WRITE              | null          | null        | 100,000     |
-| 1       | Metadata operation | null          | null        | null        |
-| 0       | CREATE TABLE       | null          | null        | null        |
+| Metric | Before | After |
+|---|---:|---:|
+| Records | 1,000,000 | 1,000,000 |
+| Active Parquet files | 20 | 2 |
+| Active table size | 48 MiB | 45 MiB |
+| Average file size | 2.4 MiB | 22.5 MiB |
+| Query elapsed time | 4.2 sec | 1.8 sec |
 
-Version numbers and operation metrics depend on the actual transactions performed.
+**Explanation:** Use the actual output to create a bar chart in Databricks: add visualization, choose Bar Chart, set X to stage and Y to active_files. Repeat for average_file_mib or query_seconds. Inspect See performance/query profile for scan and I/O metrics; repeat queries before drawing timing conclusions.
 
-### **What happened inside&#x20;**`_delta_log`**?**
+![Figure 7. Example before-and-after charts.](optimize_assets/07_comparison.png)
 
-### **Delta Lake transaction log**
+## Cell 11: Audit table history
 
-**Version 11**
-
-Before OPTIMIZE
-
-file-01.parquet
-
-file-02.parquet
-
-...
-
-file-20.parquet
-
-20 active data files
-
-**Version 12**
-
-After OPTIMIZE
-
-Remove 20 old files
-
-Add new-file-01
-
-Add new-file-02
-
-2 active data files
-
-Old files remain physically available until eligible for VACUUM cleanup.
-
-Conceptually, the Delta transaction log records actions similar to:
-
+```python
+display(spark.sql(f"DESCRIBE HISTORY {TABLE}").selectExpr(
+    "version", "timestamp", "operation",
+    "operationMetrics['numRemovedFiles'] AS files_removed",
+    "operationMetrics['numAddedFiles'] AS files_added",
+    "operationMetrics['numOutputRows'] AS output_rows"
+))
 ```
+
+**Expected / sample output**
+
+| Version | Operation | Removed | Added | Output rows |
+|---:|---|---:|---:|---:|
+| 12 | OPTIMIZE | 20 | 2 | null |
+| 11 | WRITE | null | null | 100,000 |
+| 10 | WRITE | null | null | 100,000 |
+| ... | WRITE | null | null | 100,000 |
+| 1 | Metadata operation | null | null | null |
+| 0 | CREATE TABLE | null | null | null |
+
+**Explanation:** DESCRIBE HISTORY exposes operation metrics; version numbers and keys depend on actual transactions. A successful compaction reports added and removed files. The Delta transaction log tracks the current snapshot.
+
+![Figure 8. Snapshot transition in the transaction log.](optimize_assets/08_transaction_log.png)
+
+Conceptual transaction log entries:
+
+```json
 {"remove": {"path": "old-file-01.parquet", "dataChange": false}}
 {"remove": {"path": "old-file-02.parquet", "dataChange": false}}
 {"add": {"path": "new-file-01.parquet", "dataChange": false}}
 ```
 
-These are simplified examples of log entries.
+dataChange: false means the operation reorganizes existing data rather than changing logical records. The entries above are simplified, not actual log contents.
 
-`dataChange: false` indicates that the operation is reorganizing existing data rather than performing a logical modification of the records.
+## Cell 12: Run plain OPTIMIZE a second time
 
-## **Cell 12: Execute OPTIMIZE again**
-
-What happens if we execute `OPTIMIZE` on an already optimized table?
-
-```
-second_before = table_stats()display(spark.sql(f"OPTIMIZE {TABLE}"))second_after = table_stats()print("Files before:", second_before["numFiles"])print("Files after:", second_after["numFiles"])
-```
-
-**Sample output:**
-
-```
-Files before: 2
-Files after: 2
+```python
+second_before = table_stats()
+display(spark.sql(f"OPTIMIZE {TABLE}"))
+second_after = table_stats()
+print("Files before second OPTIMIZE:", second_before["numFiles"])
+print("Files after second OPTIMIZE:", second_after["numFiles"])
 ```
 
-| Metric          | Value |
-| --------------- | ----- |
-| numFilesAdded   | 0     |
-| numFilesRemoved | 0     |
+**Expected / sample output**
 
-### **Explanation**
-
-Plain bin-packing optimization is **idempotent**.
-
-If the data has not changed and the existing files are already adequately compacted, running plain `OPTIMIZE` again does not require further compaction.&#x20;
-
-[image](https://www.google.com/s2/favicons?domain=https://docs.databricks.com\&sz=32)
-
-Databricks on AWS
-
-
-
-# **5. What if we insert new records after OPTIMIZE?**
-
-Consider an application that continues inserting order data every hour.
-
-Illustrative incremental compaction. Previously optimized files may be retained or rewritten as appropriate.
-
-Run this additional cell to simulate new incoming data.
-
-```
-spark.sql(f"""    INSERT INTO {TABLE}    SELECT        id,        pmod(id, 10000),        100 + pmod(id, 1000),        'PLACED',        sha2(CAST(id AS STRING), 256)    FROM range(1000000, 1100000, 1, 4)""").collect()display(    spark.sql(f"DESCRIBE DETAIL {TABLE}")    .select("numFiles", "sizeInBytes"))
+```text
+Files before second OPTIMIZE: 2
+Files after second OPTIMIZE: 2
 ```
 
-Then execute:
+| Metric | Example |
+|---|---:|
+| numFilesAdded | 0 |
+| numFilesRemoved | 0 |
 
+**Explanation:** Plain bin packing is idempotent for unchanged data. If files have already been compacted and there are no concurrent writes or automated changes, the second operation generally does no additional work.
+
+# 4. Additional experiment: insert data after OPTIMIZE
+
+![Figure 9. Incremental ingestion after compaction.](optimize_assets/09_incremental.png)
+
+```python
+spark.sql(f"""
+    INSERT INTO {TABLE}
+    SELECT id, pmod(id, 10000), 100 + pmod(id, 1000),
+           'PLACED', sha2(CAST(id AS STRING), 256)
+    FROM range(1000000, 1100000, 1, 4)
+""").collect()
+
+display(spark.sql(f"DESCRIBE DETAIL {TABLE}")
+             .select("numFiles", "sizeInBytes"))
 ```
+
+Expected: 100,000 additional rows, making 1,100,000 total. File counts vary. Run another compaction:
+
+```python
 display(spark.sql(f"OPTIMIZE {TABLE}"))
 ```
 
-The total record count is now 1,100,000. Running `OPTIMIZE` again can compact eligible files created by the latest ingestion.
+Existing large files may be retained or rewritten as appropriate. Run the append cell only once to avoid duplicate IDs.
 
-# **6. Does OPTIMIZE group records based on customer_id?**
+# 5. Does OPTIMIZE group by customer_id?
 
-**No. Plain OPTIMIZE performs file-size-based compaction, not customer-based grouping.**
+No. Plain OPTIMIZE performs file-size-based compaction, not customer-based grouping.
 
-Suppose there are three files:
+![Figure 10. Customer records need not be grouped after plain compaction.](optimize_assets/10_customer_grouping.png)
 
-### **Before OPTIMIZE**
+To improve locality by customer_id, consider Z-ORDER on a compatible non-liquid-clustered table:
 
-**File 1**
-
-C101
-
-C102
-
-C103
-
-**File 2**
-
-C101
-
-C104
-
-C105
-
-**File 3**
-
-C102
-
-C103
-
-C104
-
-**Plain OPTIMIZE**
-
-**One larger file (possible layout)**
-
-C101
-
-C102
-
-C103
-
-C101
-
-C104
-
-C105
-
-C102
-
-C103
-
-C104
-
-Customer records are not necessarily grouped together. Row ordering is not guaranteed.
-
-If you want to improve the physical locality of records based on `customer_id`, you can consider:
-
-```
-display(spark.sql(f"""    OPTIMIZE {TABLE}    ZORDER BY (customer_id)"""))
+```python
+display(spark.sql(f"""
+    OPTIMIZE {TABLE} ZORDER BY (customer_id)
+"""))
 ```
 
-Alternatively, consider Liquid Clustering for supported tables.
+| Technique | Main purpose |
+|---|---|
+| OPTIMIZE | Bin-pack eligible small files |
+| Z-ORDER | Improve column locality and data skipping |
+| Liquid Clustering | Organize data using adaptable clustering keys |
+| Partitioning | Divide data by partition-column values |
 
-| Technique         | Main purpose                                         |
-| ----------------- | ---------------------------------------------------- |
-| OPTIMIZE          | Combine small files based on file sizes              |
-| Z-ORDER           | Improve column-based data locality and data skipping |
-| Liquid Clustering | Organize data using adaptable clustering keys        |
-| Partitioning      | Physically divide data using partition-column values |
+# 6. OPTIMIZE vs VACUUM
 
-# **7. OPTIMIZE vs VACUUM**
+![Figure 11. Rewriting files vs physically deleting obsolete files.](optimize_assets/11_vacuum.png)
 
-These are two different operations that complement each other.
+| Feature | OPTIMIZE | VACUUM |
+|---|---|---|
+| Main purpose | Improve file layout | Clean obsolete files |
+| Combines small files | Yes | No |
+| Creates new Parquet files | When compaction occurs | No |
+| Physically deletes obsolete files | No | Yes, when eligible |
+| Improves scan efficiency | Can improve | Not primary purpose |
+| Reduces obsolete storage | Not immediately | Yes |
+| Affects historical time travel | Not by itself | Can remove historical files |
 
-| Feature                                        | OPTIMIZE                  | VACUUM                  |
-| ---------------------------------------------- | ------------------------- | ----------------------- |
-| Main purpose                                   | Improve file layout       | Clean obsolete files    |
-| Combines small files                           | Yes                       | No                      |
-| Creates new Parquet files                      | Yes, if compaction occurs | No                      |
-| Physically deletes obsolete files              | No                        | Yes, when eligible      |
-| Improves file scan efficiency                  | Can improve               | Not its primary purpose |
-| Reduces obsolete storage                       | Not immediately           | Yes                     |
-| Can affect historical time travel availability | Not by itself             | Yes                     |
+# 7. File compaction simulator
 
-# **8. File compaction simulator**
+For idealized packing, estimated output files = min(input file count, ceiling(total data size / target file size)). Reduction = (1 − output/input) × 100%. Average output size = total data size / output files. The original chat's interactive simulator is represented as a static worked example in these files. It assumes unchanged compressed size, no partition boundaries, and ideal packing; actual results vary.
 
-Use the following interactive example to explain file compaction to students. Adjust the number of small files, their average size and the hypothetical target file size.
+![Figure 12. Static simulator example: 100 files × 5 MiB, target 128 MiB.](optimize_assets/12_simulator.png)
 
-## **OPTIMIZE file compaction simulator**
+# 8. Troubleshooting in Free Edition
 
-Number of small files
+| Problem | Reason | Solution |
+|---|---|---|
+| One file before OPTIMIZE | Automatic compaction or optimized writes | Inspect properties; try more smaller appends |
+| OPTIMIZE removes zero files | No eligible files | Inspect file sizes and history |
+| Spark config unavailable | Serverless restrictions | Use supported table properties |
+| Query slower after OPTIMIZE | Cache, startup, data skipping or compute variation | Repeat and compare query profiles |
+| Storage increases after OPTIMIZE | Old and new files coexist | Wait for retention; use VACUUM when eligible |
+| Cannot disable predictive optimization | Feature or permissions | Continue and inspect actual counts |
 
-**100**
+# 9. Production guidance and interview points
 
-Average small file size
-
-**5 MiB**
-
-Hypothetical target file size
-
-64 MiB128 MiB256 MiB1 GiB
-
-Total data size
-
-# **500 MiB**
-
-Estimated output files
-
-# **4**
-
-File count reduction
-
-# **96.0%**
-
-Average output size
-
-# **125.0 MiB**
-
-Before
-
-**100 files**
-
-After
-
-**4 files**
-
-This simplified simulator assumes ideal packing, no partition boundaries and unchanged compressed data size. Actual Databricks results vary.
-
-# **9. Common issues in Databricks Free Edition**
-
-| Problem                                   | Reason                                                      | Solution                                                   |
-| ----------------------------------------- | ----------------------------------------------------------- | ---------------------------------------------------------- |
-| Only one file before OPTIMIZE             | Automatic compaction or write optimization                  | Check table properties and create more incremental batches |
-| OPTIMIZE removes zero files               | No eligible files for compaction                            | Inspect file sizes and table history                       |
-| Spark configuration not available         | Serverless configuration restrictions                       | Use supported table-level properties                       |
-| Query slower after OPTIMIZE               | Cache, startup overhead, data skipping or compute variation | Repeat queries and compare query profiles                  |
-| Physical storage increases after OPTIMIZE | Old and new files coexist                                   | Allow retention period and perform VACUUM                  |
-| Cannot disable predictive optimization    | Feature or permission limitations                           | Continue the lab and inspect actual file counts            |
-
-The downloadable notebook has been checked for Python syntax, but I cannot execute it against your Databricks workspace. Its actual file counts, storage sizes and query timings will be generated when you run it.
-
-# **10. When should OPTIMIZE be used in production?**
-
-| Use case                       | Recommendation                                    |
-| ------------------------------ | ------------------------------------------------- |
+| Use case | Recommendation |
+|---|---|
 | Frequent incremental ingestion | Compact periodically or use automatic maintenance |
-| Streaming pipelines            | Monitor small-file accumulation                   |
-| Frequent MERGE operations      | Compact when eligible small files accumulate      |
-| Large analytical tables        | Optimize based on workload and file layout        |
-| Already optimized tables       | Avoid unnecessary manual optimization             |
-| Unity Catalog managed tables   | Prefer predictive optimization where supported    |
+| Streaming | Monitor small-file accumulation |
+| Frequent MERGE operations | Compact when eligible files accumulate |
+| Large analytical tables | Optimize based on workload and layout |
+| Already optimized tables | Avoid unnecessary manual maintenance |
+| Unity Catalog managed tables | Prefer predictive optimization where supported |
 
-## **Key points for interviews and training**
-
-- `OPTIMIZE` solves the small-file problem in Delta Lake.
-- It uses bin packing for standard file compaction.
-- It changes the physical layout without changing the logical business data.
-- It does not guarantee grouping records by a particular business column.
-- It performs file compaction within partition boundaries for partitioned tables.
-- It records file changes in the Delta transaction log.
+- OPTIMIZE solves the small-file problem using bin packing for standard compaction.
+- It reorganizes physical storage without changing logical business data.
+- It does not guarantee grouping by business column.
+- On partitioned tables, compaction occurs within partition boundaries.
+- File changes are recorded in the Delta transaction log.
 - Plain bin-packing optimization is idempotent.
-- `VACUUM`, not `OPTIMIZE`, physically removes eligible obsolete data files.
+- VACUUM physically removes eligible obsolete files; OPTIMIZE does not.
 
-**In simple terms: OPTIMIZE reduces the number of files Spark needs to manage, not the number of records the table contains.**
+**In simple terms: OPTIMIZE reduces the number of files Spark needs to manage, not the number of records in the table.**
+
+## Optional lab cleanup
+
+Uncomment only if you want to remove the uniquely named practice table.
+
+```python
+# spark.sql(f"DROP TABLE IF EXISTS {TABLE}").collect()
+print("Lab table retained:", TABLE)
+```
+
+## References for further study
+
+- [Databricks: Optimize data file layout](https://docs.databricks.com/aws/en/delta/optimize)
+- [Databricks: Control data file size](https://docs.databricks.com/aws/en/delta/tune-file-size)
+- [Databricks: File metadata column](https://docs.databricks.com/aws/en/ingestion/file-metadata-column)
+- [Databricks: Table history](https://docs.databricks.com/aws/en/delta/history)
+
+All charts and outputs are examples, not measured results from a live workspace. The code is intended to be executed in Databricks.
