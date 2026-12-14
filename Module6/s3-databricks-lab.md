@@ -1,71 +1,62 @@
-# **Databricks end-to-end ELT pipeline using AWS S3**
+# End-to-end ELT pipeline using AWS S3
 
-In this hands-on lab, we will create a real-world **Order Sales ELT Pipeline** using AWS S3, PySpark, Delta Lake, Unity Catalog, Medallion Architecture and Databricks Lakeflow Jobs (Workflows).
+> Full lab from the original ELT response, using the complete importable notebook source. All code blocks retain their indentation. Visuals are included in the companion ZIP; extract it alongside this Markdown file to display them.
 
-The pipeline will execute **on demand (ad hoc)** rather than on a schedule.
+Bronze • Silver • Gold | PySpark • Delta Lake • Unity Catalog • Lakeflow Jobs
 
-Since your AWS S3 connection is already configured, we will directly use the S3 bucket to ingest the data without repeating the IAM role and storage credential setup.
+Build an ad hoc Order Sales pipeline that extracts CSV data from an existing S3 connection, loads raw data with audit columns, validates and transforms it in Silver, and publishes business-ready sales metrics in Gold.
 
-## **1. Solution architecture**
+![Figure 01](elt_md_assets/figure_01.png)
 
-**Databricks Lakeflow Jobs — Run Now**
+*Figure 1. S3-to-Gold architecture, including the quarantine path.*
 
-### **Technologies used**
+Lab outcome: 14 raw records, 7 clean records, 7 rejected records, 4 Gold groups and ₹6,200 completed-order revenue.
 
-| Component          | Technology               |
-| ------------------ | ------------------------ |
-| Source system      | AWS S3                   |
-| Source file format | CSV                      |
-| Processing engine  | Apache Spark / PySpark   |
-| Storage format     | Delta Lake               |
-| Data architecture  | Medallion Architecture   |
-| Governance         | Unity Catalog            |
-| Data quality       | PySpark validation rules |
-| Orchestration      | Databricks Lakeflow Jobs |
-| Execution mode     | Ad hoc / On demand       |
-| Loading strategy   | Full snapshot refresh    |
+## 1. Solution overview
 
-### **Why is this an ELT pipeline?**
+| Component | Technology |
+| --- | --- |
+| Source system | AWS S3 |
+| Source file format | CSV |
+| Processing engine | Apache Spark / PySpark |
+| Storage format | Delta Lake |
+| Data architecture | Medallion Architecture |
+| Governance | Unity Catalog |
+| Data quality | PySpark validation rules |
+| Orchestration | Databricks Lakeflow Jobs (Workflows) |
+| Execution mode | Ad hoc / on demand |
+| Loading strategy | Full snapshot refresh |
 
-| Stage     | Operation                                                |
-| --------- | -------------------------------------------------------- |
-| Extract   | Read CSV data from AWS S3                                |
-| Load      | Load raw data into the Bronze Delta table                |
-| Transform | Apply DQ checks, cleansing and transformations in Silver |
-| Serve     | Aggregate business-ready data into Gold                  |
+### Why this is ELT
 
-Unlike ETL, we are loading the raw business data into Databricks before performing the main transformations.
+| Stage | Operation |
+| --- | --- |
+| Extract | Read CSV data from AWS S3 |
+| Load | Load raw data into Bronze Delta table |
+| Transform | Perform DQ checks, cleansing and transformations in Silver |
+| Serve | Aggregate business-ready data into Gold |
 
-For this lab, I am using a **full-refresh snapshot strategy**. Running the same file multiple times will not create duplicate records in the target tables. Each successful execution replaces the previous snapshot. An incremental historical pipeline would require a different loading strategy, such as `MERGE INTO` or `COPY INTO`.
+Unlike ETL, the main business transformations happen after the data is loaded into Databricks. The lab uses a full-refresh snapshot: rerunning the same complete file replaces the target snapshots instead of appending duplicates. For incremental historical loads use a different strategy such as MERGE INTO or COPY INTO.
 
-## **2. Download ready-to-execute notebooks and dataset**
+### 2. Project files
 
-I have created the sample CSV and complete Databricks notebooks in importable source format.
+| File | Purpose |
+| --- | --- |
+| orders.csv | Sample CSV with valid and deliberately invalid records |
+| 01_bronze.py | Bronze ingestion notebook |
+| 02_silver.py | Silver DQ and transformation notebook |
+| 03_gold.py | Gold aggregation notebook |
+| 04_validate.sql | SQL validation notebook |
+| README.md | Setup instructions and loading policy |
+| databricks_elt_lab.zip | All six files in the original project archive |
 
-**Complete Databricks ELT Lab**
+All notebook source is reproduced as editable, copyable code in this guide. The notebook cells below follow the original downloadable source, with its extra validation and reconciliation guards. The cells have been subdivided for teaching; execute them in the order shown.
 
-3 Python notebooks, 1 SQL notebook, CSV dataset and README
+## 3. Source dataset and DQ issues
 
-Download complete project ZIP
+Save the following exact content as orders.csv (UTF-8). The data intentionally contains invalid values and duplicate order IDs.
 
-Individual files:
-
-| File                                  | Download         |
-| ------------------------------------- | ---------------- |
-| Sample CSV dataset                    | orders.csv⁠      |
-| Bronze ingestion notebook             | 01_bronze.py⁠    |
-| Silver DQ and transformation notebook | 02_silver.py⁠    |
-| Gold aggregation notebook             | 03_gold.py⁠      |
-| SQL validation notebook               | 04_validate.sql⁠ |
-| Project instructions                  | README.md⁠       |
-
-## **3. Understanding the source dataset**
-
-We will use an e-commerce orders dataset containing both valid and intentionally invalid records.
-
-### **CSV file structure**
-
-```
+```csv
 order_id,customer_id,order_date,city,category,quantity,unit_price,status
 O1001,C001,2026-12-01,bengaluru,electronics,2,1000,completed
 O1002,C002,2026-12-01,Delhi,grocery,3,200,COMPLETED
@@ -83,185 +74,156 @@ O1013,C012,2026-12-05,Bengaluru,grocery,1,250,completed
 O1013,C012,2026-12-05,Bengaluru,grocery,1,250,completed
 ```
 
-### **Intentional data quality issues**
+| Order ID | Data quality issue |
+| --- | --- |
+| O1008 | Customer ID is missing |
+| O1009 | Quantity is negative |
+| O1010 | Price contains a non-numeric value |
+| O1011 | Invalid calendar date |
+| O1012 | Invalid order status |
+| O1013 | Duplicate order ID (first occurrence) |
+| O1013 | Duplicate order ID (second occurrence) |
 
-| Order ID | Data quality issue                 |
-| -------- | ---------------------------------- |
-| O1008    | Customer ID is missing             |
-| O1009    | Quantity is negative               |
-| O1010    | Price contains a non-numeric value |
-| O1011    | Invalid calendar date              |
-| O1012    | Invalid order status               |
-| O1013    | Duplicate order ID                 |
-| O1013    | Duplicate order ID                 |
+Both occurrences of the duplicate order are rejected because no reliable business rule is available to select one.
 
-Both occurrences of the duplicate order will be rejected because we do not have a reliable business rule to decide which one should be retained.
+![Figure 02](elt_md_assets/figure_02.png)
 
-Source records
+*Figure 2. Expected sample DQ distribution.*
 
-# **14**
+## Phase 1 — Environment setup
 
-Valid records
+### 4. Upload CSV to AWS S3
 
-# **7**
+Open AWS Console → S3 → your existing bucket. Create elt-demo and upload orders.csv. The AWS S3 connection is already configured, so IAM and storage-credential setup are not repeated.
 
-Invalid records
+![Figure 03](elt_md_assets/figure_03.png)
 
-# **7**
+*Figure 3. S3 object folder layout.*
 
-50% DQ passed50% DQ failed
-
-# **Phase 1: Environment setup**
-
-## **4. Upload CSV file into AWS S3**
-
-Open AWS Console → S3 → Your existing bucket.
-
-Create a folder named `elt-demo` and upload the downloaded `orders.csv` file.
-
-**your-s3-bucket**
-
-elt-demo
-
-orders.csv
-
-Your S3 URI will look like this:
-
-```
+```text
 s3://your-s3-bucket/elt-demo/orders.csv
 ```
 
-Copy the actual S3 URI. We will pass this dynamically to the pipeline.
+Copy the actual URI. It will be passed dynamically as a pipeline parameter.
 
-## **5. Verify S3 connectivity from Databricks**
+### 5. Verify S3 connectivity
 
-Create a temporary Python notebook and execute the following.
+Create a temporary Python notebook and run:
 
+```python
+s3_path = "s3://your-s3-bucket/elt-demo/orders.csv"
+
+df = (
+    spark.read
+    .option("header", "true")
+    .csv(s3_path)
+)
+
+display(df)
 ```
-s3_path = "s3://your-s3-bucket/elt-demo/orders.csv"df = (    spark.read    .option("header", "true")    .csv(s3_path))display(df)
-```
 
-### **Expected output**
+Expected output: all 14 rows. If PERMISSION_DENIED occurs, verify READ FILES permission on the Unity Catalog external location covering this S3 path for the execution identity.
 
-All 14 records should be displayed.
+### 6. Create Bronze, Silver and Gold schemas
 
-If the connection fails with `PERMISSION_DENIED`, verify that your Databricks execution identity has `READ FILES` permission on the Unity Catalog external location covering this S3 path.&#x20;
-
-[image](https://www.google.com/s2/favicons?domain=https://docs.databricks.com\&sz=32)
-
-Databricks on AWS+1
-
-
-
-## **6. Create the Bronze, Silver and Gold schemas**
-
-First, check the available catalogs.
-
-```
+```sql
 SHOW CATALOGS;
-```
 
-For this demonstration, I am using the `workspace` catalog. Replace it with your existing writable catalog if necessary.
-
-```
 CREATE SCHEMA IF NOT EXISTS workspace.bronze;
-
 CREATE SCHEMA IF NOT EXISTS workspace.silver;
-
 CREATE SCHEMA IF NOT EXISTS workspace.gold;
 ```
 
-These commands are also included in the Bronze notebook, so executing them separately is optional.
+Use your actual writable catalog instead of workspace if required. These commands are also performed by the Bronze notebook. You need the appropriate catalog, schema and table permissions.
 
-### **Unity Catalog hierarchy**
+## 7. Import notebooks and prepare compute
 
-**workspace** (Catalog)
+![Figure 04](elt_md_assets/figure_04.png)
 
-**bronze**
+*Figure 4. Catalog, schemas and five managed Delta tables.*
 
-orders_raw
+All five tables are automatically created when the pipeline runs.
 
-**silver**
+### Import steps
 
-orders_clean
+1. Extract the original project ZIP or create notebooks manually from this guide.
+2. Open Workspace in Databricks.
+3. Create a folder named S3_ELT_Pipeline.
+4. Select Import and import the three Python source notebooks and the optional SQL validation notebook.
+5. Attach Unity Catalog-enabled compute (serverless where supported).
 
-orders_rejected
+The downloadable Python files include the Databricks notebook source header and COMMAND separators, enabling notebook import.
 
-orders_dq_summary
+### Execution prerequisites
 
-**gold**
+| Prerequisite | What to verify |
+| --- | --- |
+| Source access | Existing external location and READ FILES permission |
+| Catalog access | Writable catalog and appropriate schema/table privileges |
+| Compute | Unity Catalog-compatible compute |
+| Input | Complete CSV snapshot; source remains unchanged during execution |
+| Safety | Use dedicated demo tables; overwrites replace existing snapshots |
 
-sales_summary
+### Notebook execution order
 
-All five tables will be created automatically as managed Delta tables when the pipeline executes.
+![Figure 05](elt_md_assets/figure_05.png)
 
-## **7. Import the Databricks notebooks**
+*Figure 5. Notebook sequence and success-based dependencies.*
 
-Download and extract the ZIP file provided above.
+## Phase 2 — Bronze layer implementation
 
-Inside Databricks:
+### 8. Notebook 01 — Bronze ingestion
 
-1. Open **Workspace**.
-2. Create a folder named `S3_ELT_Pipeline`.
-3. Open the folder and select **Import**.
-4. Import the three Python files and the SQL validation file.
-5. Attach supported Unity Catalog-enabled compute, such as serverless compute where available.
+Notebook: 01_bronze. Read S3 CSV; retain original source values; validate the header and nonempty input; generate audit columns; store in a managed Bronze Delta table.
 
-The Python files already contain the Databricks notebook source header and cell separators, so they can be imported as notebooks.&#x20;
+#### Cell 1 — Import libraries and define parameters
 
-[image](https://www.google.com/s2/favicons?domain=https://docs.databricks.com\&sz=32)
+```python
+import re
+from pyspark.sql import functions as F
 
-Databricks on AWS+1
-
-
-
-# **Phase 2: Bronze layer implementation**
-
-## **8. Notebook 01 — Bronze ingestion**
-
-**Notebook name:** `01_bronze`
-
-### **Objective**
-
-- Read CSV data from AWS S3.
-- Retain original source values.
-- Validate the CSV header.
-- Add technical audit columns.
-- Store the data in a Bronze Delta table.
-
-### **Cell 1: Import libraries and create parameters**
-
-```
-from pyspark.sql import functions as Fdbutils.widgets.text("catalog", "workspace")dbutils.widgets.text(    "s3_path",    "s3://your-s3-bucket/elt-demo/orders.csv")dbutils.widgets.text("run_id", "manual-demo")catalog = dbutils.widgets.get("catalog")s3_path = dbutils.widgets.get("s3_path")run_id = dbutils.widgets.get("run_id")bronze_table = f"{catalog}.bronze.orders_raw"print("Catalog:", catalog)print("Source:", s3_path)print("Run ID:", run_id)
+dbutils.widgets.text("catalog", "workspace")
+dbutils.widgets.text("s3_path", "s3://YOUR-BUCKET/elt-demo/orders.csv")
+dbutils.widgets.text("run_id", "manual-demo")
+catalog = dbutils.widgets.get("catalog").strip()
+s3_path = dbutils.widgets.get("s3_path").strip()
+run_id = dbutils.widgets.get("run_id").strip()
+assert re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", catalog), "Use a simple catalog name"
+assert s3_path.startswith("s3://") and "YOUR-BUCKET" not in s3_path, "Set a real S3 path"
+assert run_id, "run_id is required"
+for layer in ["bronze", "silver", "gold"]:
+    spark.sql(f"CREATE SCHEMA IF NOT EXISTS `{catalog}`.`{layer}`")
+bronze_table = f"{catalog}.bronze.orders_raw"
 ```
 
-Widgets allow us to pass different input values dynamically without changing the notebook code.
+Widgets allow the same code to receive different input values. The catalog guard permits simple catalog names, the S3 guard requires an actual path, and the run_id is required. The schema loop creates the three layers automatically.
 
-### **Cell 2: Read raw data from S3**
+#### Cell 2 — Read raw CSV and validate the header
 
-```
-raw_df = (    spark.read    .option("header", "true")    .option("inferSchema", "false")    .option("mode", "FAILFAST")    .csv(s3_path))display(raw_df)
-```
-
-### **Why are we using&#x20;**`inferSchema=false`**?**
-
-Because Bronze should preserve raw source values as much as possible.
-
-For example, the source contains:
-
-```
-unit_price = abc
+```python
+expected = ["order_id", "customer_id", "order_date", "city", "category", "quantity", "unit_price", "status"]
+raw = (spark.read.option("header", "true")
+       .option("inferSchema", "false")
+       .option("mode", "FAILFAST")
+       .csv(s3_path))
+assert raw.columns == expected, f"Unexpected CSV header: {raw.columns}"
+assert raw.limit(1).count() > 0, "Empty source; refusing to overwrite Bronze"
 ```
 
-If we try to enforce a numeric schema during ingestion, we risk losing the original invalid value. Instead, we will retain it as a string in Bronze and validate it in Silver.
+inferSchema=false keeps business fields as strings. For example, unit_price=abc is preserved in Bronze rather than prematurely converted to null. FAILFAST is used for structural parsing failures; business-rule failures are handled in Silver.
 
-```
-raw_df.printSchema()
+#### Inspect source (optional teaching cell)
+
+```python
+display(raw)
+raw.printSchema()
 ```
 
-Expected schema:
+## 8. Bronze ingestion — audit and write
 
-```
+#### Expected raw schema
+
+```text
 root
  |-- order_id: string
  |-- customer_id: string
@@ -273,512 +235,446 @@ root
  |-- status: string
 ```
 
-### **Cell 3: Add audit columns**
+#### Cell 3 — Add technical audit columns
 
-```
-bronze_df = raw_df.select(    "*",    F.col("_metadata.file_path").alias("_source_file"))bronze_df = (    bronze_df    .withColumn("_source_system", F.lit("AWS_S3"))    .withColumn("_run_id", F.lit(run_id))    .withColumn("_ingested_at", F.current_timestamp()))display(bronze_df)
-```
-
-Databricks provides the hidden `_metadata` column to capture file-level information such as the source filename and path.&#x20;
-
-[image](https://www.google.com/s2/favicons?domain=https://docs.databricks.com\&sz=32)
-
-Databricks on AWS
-
-
-
-### **Audit columns explanation**
-
-| Audit column      | Purpose                                 |
-| ----------------- | --------------------------------------- |
-| `_source_file`    | Identifies the original S3 file         |
-| `_source_system`  | Identifies the source system            |
-| `_run_id`         | Identifies the pipeline execution       |
-| `_ingested_at`    | Records the Bronze ingestion timestamp  |
-| `_validated_at`   | Records when Silver processing occurred |
-| `_gold_loaded_at` | Records Gold processing time            |
-
-### **Cell 4: Write data into Bronze Delta table**
-
-```
-(    bronze_df.write    .format("delta")    .mode("overwrite")    .saveAsTable(bronze_table))
+```python
+bronze = raw.select("*", F.col("_metadata.file_path").alias("_source_file"))
+bronze = (bronze.withColumn("_source_system", F.lit("AWS_S3"))
+          .withColumn("_run_id", F.lit(run_id))
+          .withColumn("_ingested_at", F.current_timestamp()))
 ```
 
-### **Cell 5: Validate Bronze data**
+The Databricks hidden _metadata column provides source file information, including the path.
 
-```
-bronze = spark.table(bronze_table)print("Bronze record count:", bronze.count())display(bronze)
-```
-
-Expected output:
-
-```
-Bronze record count: 14
+```python
+display(bronze)
 ```
 
-The downloadable notebook additionally validates the expected CSV header, rejects empty inputs and creates the schemas automatically.
+| Audit column | Purpose |
+| --- | --- |
+| _source_file | Original S3 file path |
+| _source_system | Source system: AWS_S3 |
+| _run_id | Pipeline execution identifier |
+| _ingested_at | Bronze ingestion timestamp |
+| _validated_at | Silver validation timestamp |
+| _gold_loaded_at | Gold processing timestamp |
 
-# **Phase 3: Silver layer implementation**
+#### Cells 4–5 — Write and validate Bronze Delta table
 
-## **9. Notebook 02 — Data Quality and transformation**
-
-**Notebook name:** `02_silver`
-
-This is the most important notebook of the pipeline.
-
-## **10. Define the Data Quality rules**
-
-| Rule ID | Rule                                 | Error code          |
-| ------- | ------------------------------------ | ------------------- |
-| DQ01    | Order ID must not be empty           | MISSING_ORDER_ID    |
-| DQ02    | Customer ID must not be empty        | MISSING_CUSTOMER_ID |
-| DQ03    | Order date must be valid             | INVALID_ORDER_DATE  |
-| DQ04    | City must not be empty               | MISSING_CITY        |
-| DQ05    | Category must not be empty           | MISSING_CATEGORY    |
-| DQ06    | Quantity must be a positive integer  | INVALID_QUANTITY    |
-| DQ07    | Unit price must be a positive number | INVALID_UNIT_PRICE  |
-| DQ08    | Status must be from an allowed list  | INVALID_STATUS      |
-| DQ09    | Order ID must be unique              | DUPLICATE_ORDER_ID  |
-
-## **11. Implement the Silver notebook**
-
-### **Cell 1: Read data from Bronze**
-
-```
-from pyspark.sql import functions as Ffrom pyspark.sql import Windowdbutils.widgets.text("catalog", "workspace")dbutils.widgets.text("run_id", "manual-demo")catalog = dbutils.widgets.get("catalog")run_id = dbutils.widgets.get("run_id")bronze_table = f"{catalog}.bronze.orders_raw"clean_table = f"{catalog}.silver.orders_clean"reject_table = f"{catalog}.silver.orders_rejected"summary_table = f"{catalog}.silver.orders_dq_summary"bronze_df = spark.table(bronze_table)display(bronze_df)
+```python
+# Full snapshot overwrite: use dedicated demo tables only.
+bronze.write.format("delta").mode("overwrite").saveAsTable(bronze_table)
+saved = spark.table(bronze_table)
+print(f"Bronze rows: {saved.count()}, run_id: {run_id}")
+display(saved)
 ```
 
-### **Cell 2: Preserve original source values**
+Expected: Bronze rows: 14, run_id: manual-demo (or your actual job ID).
 
-```
-raw_columns = [    "order_id",    "customer_id",    "order_date",    "city",    "category",    "quantity",    "unit_price",    "status"]df = bronze_df.withColumn(    "_raw",    F.struct(*raw_columns))
-```
+## Phase 3 — Silver layer implementation
 
-We preserve original values so that invalid records can be investigated without losing the actual source data.
+### 9. Notebook 02 — DQ and transformation
 
-### **Cell 3: Standardize data and perform type casting**
+Read Bronze; preserve raw values; normalize data; safely convert types; detect duplicates; separate valid and invalid records; write clean data, quarantine and DQ metrics.
 
-```
-df = (    df    .withColumn(        "order_id",        F.upper(F.trim("order_id"))    )    .withColumn(        "customer_id",        F.upper(F.trim("customer_id"))    )    .withColumn(        "city",        F.initcap(F.trim("city"))    )    .withColumn(        "category",        F.upper(F.trim("category"))    )    .withColumn(        "status",        F.upper(F.trim("status"))    )    .withColumn(        "order_date",        F.expr("try_cast(trim(order_date) AS DATE)")    )    .withColumn(        "quantity",        F.expr("try_cast(trim(quantity) AS INT)")
-```
+![Figure 06](elt_md_assets/figure_06.png)
 
-### **Why use TRY_CAST instead of CAST?**
+*Figure 6. Valid and rejected record routing.*
 
-A regular cast can raise an exception for malformed data under ANSI mode. `TRY_CAST` returns null for supported conversions when the input value is invalid.&#x20;
+### 10. Data quality rules
 
-[image](https://www.google.com/s2/favicons?domain=https://docs.databricks.com\&sz=32)
+| Rule | Condition | Error code |
+| --- | --- | --- |
+| DQ01 | Order ID must not be empty | MISSING_ORDER_ID |
+| DQ02 | Customer ID must not be empty | MISSING_CUSTOMER_ID |
+| DQ03 | Order date must be valid | INVALID_ORDER_DATE |
+| DQ04 | City must not be empty | MISSING_CITY |
+| DQ05 | Category must not be empty | MISSING_CATEGORY |
+| DQ06 | Quantity must be a positive integer | INVALID_QUANTITY |
+| DQ07 | Unit price must be a positive number | INVALID_UNIT_PRICE |
+| DQ08 | Status must be allowed | INVALID_STATUS |
+| DQ09 | Order ID must be unique | DUPLICATE_ORDER_ID |
 
-Databricks on AWS
+The allowed status values are COMPLETED, PENDING and CANCELLED. Multiple failing rules can be recorded against the same row.
 
+## 11. Silver notebook — read and standardize
 
+#### Cell 1 — Read data from Bronze
 
-| Input          | Transformation   | Output      |
-| -------------- | ---------------- | ----------- |
-| `bengaluru`    | INITCAP          | Bengaluru   |
-| `BENGALURU`    | INITCAP          | Bengaluru   |
-| `completed`    | UPPER            | COMPLETED   |
-| `Electronics`  | UPPER            | ELECTRONICS |
-| `"1000"`       | TRY_CAST decimal | 1000.00     |
-| `"abc"`        | TRY_CAST decimal | NULL        |
-| `"2026-02-30"` | TRY_CAST date    | NULL        |
+```python
+import re
+from datetime import datetime, timezone
+from pyspark.sql import functions as F, Window
 
-These null values will be identified by our DQ rules.
-
-### **Cell 4: Identify duplicate records**
-
-```
-window_spec = Window.partitionBy("order_id")df = df.withColumn(    "_duplicate_count",    F.count("*").over(window_spec))display(    df.filter(F.col("_duplicate_count") > 1))
-```
-
-Expected output:
-
-| order_id | customer_id | \_duplicate_count |
-| -------- | ----------- | ----------------- |
-| O1013    | C012        | 2                 |
-| O1013    | C012        | 2                 |
-
-Unlike `dropDuplicates()`, this approach allows us to identify and quarantine both duplicate records with a proper error reason.
-
-### **Cell 5: Apply all Data Quality rules**
-
-```
-def missing(column_name):    return (        F.col(column_name).isNull()        | (F.trim(F.col(column_name)) == "")    )rules = [    (        missing("order_id"),        "MISSING_ORDER_ID"    ),    (        missing("customer_id"),        "MISSING_CUSTOMER_ID"    ),    (        F.col("order_date").isNull(),        "INVALID_ORDER_DATE"    ),    (        missing("city"),        "MISSING_CITY"    ),    (        missing("category"),        "MISSING_CATEGORY"    ),    (        F.col("quantity").isNull()        | (F.col("quantity") <= 0),        "INVALID_QUANTITY"    ),
+dbutils.widgets.text("catalog", "workspace")
+dbutils.widgets.text("run_id", "manual-demo")
+catalog = dbutils.widgets.get("catalog").strip()
+run_id = dbutils.widgets.get("run_id").strip()
+assert re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", catalog), "Use a simple catalog name"
+assert run_id, "run_id is required"
+bronze_table = f"{catalog}.bronze.orders_raw"
+clean_table = f"{catalog}.silver.orders_clean"
+reject_table = f"{catalog}.silver.orders_rejected"
+summary_table = f"{catalog}.silver.orders_dq_summary"
+raw_cols = ["order_id", "customer_id", "order_date", "city", "category", "quantity", "unit_price", "status"]
+audit_cols = ["_source_file", "_source_system", "_run_id", "_ingested_at"]
+bronze = spark.table(bronze_table)
+bronze_count = bronze.count()
+assert bronze_count > 0 and bronze.filter(~F.col("_run_id").eqNullSafe(F.lit(run_id))).count() == 0, "Bronze snapshot does not match this run"
+validated_at = datetime.now(timezone.utc)
 ```
 
-Apply the rules dynamically.
+The run ID guard prevents a stale Bronze snapshot being processed as a new execution. A single validation timestamp is shared by the Silver outputs.
 
-```
-df = df.withColumn(    "_dq_errors",    F.filter(        F.array(            *[                F.when(condition, F.lit(error))                for condition, error in rules            ]        ),        lambda x: x.isNotNull()    ))df = df.withColumn(    "_validated_at",    F.current_timestamp())display(    df.select("order_id", "_dq_errors"))
-```
-
-This approach can capture multiple DQ failures against a single record.
-
-Expected output:
-
-| order_id | \_dq_errors           |
-| -------- | --------------------- |
-| O1001    | []                    |
-| O1002    | []                    |
-| O1008    | [MISSING_CUSTOMER_ID] |
-| O1009    | [INVALID_QUANTITY]    |
-| O1010    | [INVALID_UNIT_PRICE]  |
-| O1011    | [INVALID_ORDER_DATE]  |
-| O1012    | [INVALID_STATUS]      |
-| O1013    | [DUPLICATE_ORDER_ID]  |
-
-An empty array means the record has passed every DQ rule.
-
-### **Cell 6: Segregate valid and invalid records**
-
-```
-valid_df = df.filter(    F.size("_dq_errors") == 0)rejected_df = df.filter(    F.size("_dq_errors") > 0)print("Valid records:", valid_df.count())print("Rejected records:", rejected_df.count())
+```python
+display(bronze)
 ```
 
-Expected output:
+#### Cell 2 — Preserve original values
 
-```
-Valid records: 7
-Rejected records: 7
-```
-
-### **Cell 7: Perform business transformations**
-
-Calculate the order amount using quantity and unit price.
-
-\\[ \text{Order Amount}=\text{Quantity}\times\text{Unit Price} \\]
-
-```
-valid_df = valid_df.withColumn(    "order_amount",    (        F.col("quantity") * F.col("unit_price")    ).cast("decimal(22,2)"))display(valid_df)
+```python
+# Keep the unmodified business values for the rejected-record table.
+work = bronze.withColumn("_raw", F.struct(*raw_cols))
 ```
 
-Expected output:
+The _raw struct preserves original business fields, including bad inputs, for the rejected-record table.
 
-| order_id | city      | quantity | unit_price | order_amount |
-| -------- | --------- | -------- | ---------- | ------------ |
-| O1001    | Bengaluru | 2        | 1000       | 2000         |
-| O1002    | Delhi     | 3        | 200        | 600          |
-| O1003    | Bengaluru | 1        | 1500       | 1500         |
-| O1004    | Mumbai    | 2        | 750        | 1500         |
-| O1005    | Delhi     | 1        | 400        | 400          |
-| O1006    | Mumbai    | 3        | 500        | 1500         |
-| O1007    | Bengaluru | 2        | 300        | 600          |
+#### Cell 3 — Standardize data and perform type casting
 
-### **Cell 8: Write clean records into Silver**
-
-```
-audit_columns = [    "_source_file",    "_source_system",    "_run_id",    "_ingested_at"]clean_df = valid_df.select(    *raw_columns,    "order_amount",    *audit_columns,    "_validated_at")(    clean_df.write    .format("delta")    .mode("overwrite")    .saveAsTable(clean_table))
+```python
+work = (work.withColumn("order_id", F.upper(F.trim("order_id")))
+        .withColumn("customer_id", F.upper(F.trim("customer_id")))
+        .withColumn("city", F.initcap(F.trim("city")))
+        .withColumn("category", F.upper(F.trim("category")))
+        .withColumn("status", F.upper(F.trim("status")))
+        .withColumn("order_date", F.expr("try_cast(trim(order_date) AS DATE)"))
+        .withColumn("quantity", F.expr("try_cast(trim(quantity) AS INT)"))
+        .withColumn("unit_price", F.expr("try_cast(trim(unit_price) AS DECIMAL(12,2))")))
 ```
 
-### **Cell 9: Write rejected records into quarantine table**
+TRY_CAST returns null for supported conversions when the value is malformed, instead of raising the usual ANSI casting error.
 
-```
-quarantine_df = rejected_df.select(    "_raw.*",    *audit_columns,    "_dq_errors",    "_validated_at")(    quarantine_df.write    .format("delta")    .mode("overwrite")    .saveAsTable(reject_table))display(spark.table(reject_table))
-```
-
-The original value `abc` remains available in the rejected table rather than being replaced by null.
-
-This is particularly useful when source-system teams need to investigate and correct problematic records.
-
-### **Cell 10: Generate DQ summary and reconcile counts**
-
-```
-bronze_count = bronze_df.count()valid_count = spark.table(clean_table).count()rejected_count = spark.table(reject_table).count()assert bronze_count == valid_count + rejected_count, \    "Data reconciliation failed"dq_summary = spark.createDataFrame(    [        (            run_id,            bronze_count,            valid_count,            rejected_count        )    ],    """    _run_id STRING,    bronze_rows LONG,    valid_rows LONG,    rejected_rows LONG    """)dq_summary = (    dq_summary    .withColumn(        "dq_pass_pct",        F.round(
+```python
+display(work)
 ```
 
-Expected output:
+## 11. Silver notebook — duplicates and rules
+
+| Input | Transformation | Output |
+| --- | --- | --- |
+| bengaluru | INITCAP | Bengaluru |
+| BENGALURU | INITCAP | Bengaluru |
+| completed | UPPER | COMPLETED |
+| Electronics | UPPER | ELECTRONICS |
+| "1000" | TRY_CAST decimal | 1000.00 |
+| "abc" | TRY_CAST decimal | NULL |
+| "2026-02-30" | TRY_CAST date | NULL |
+
+#### Cell 4 — Identify duplicates
+
+```python
+work = work.withColumn("_duplicate_count", F.count("*").over(Window.partitionBy("order_id")))
+
+def missing(name):
+    return F.col(name).isNull() | (F.trim(F.col(name)) == "")
+```
+
+```python
+display(work.filter(F.col("_duplicate_count") > 1))
+```
+
+| order_id | customer_id | _duplicate_count |
+| --- | --- | --- |
+| O1013 | C012 | 2 |
+| O1013 | C012 | 2 |
+
+Unlike dropDuplicates(), this approach quarantines both duplicates with a reason.
+
+#### Cell 5 — Apply all DQ rules
+
+```python
+rules = [
+    (missing("order_id"), "MISSING_ORDER_ID"),
+    (missing("customer_id"), "MISSING_CUSTOMER_ID"),
+    (F.col("order_date").isNull(), "INVALID_ORDER_DATE"),
+    (missing("city"), "MISSING_CITY"),
+    (missing("category"), "MISSING_CATEGORY"),
+    (F.col("quantity").isNull() | (F.col("quantity") <= 0), "INVALID_QUANTITY"),
+    (F.col("unit_price").isNull() | (F.col("unit_price") <= 0), "INVALID_UNIT_PRICE"),
+    (missing("status") | ~F.col("status").isin("COMPLETED", "PENDING", "CANCELLED"), "INVALID_STATUS"),
+    (~missing("order_id") & (F.col("_duplicate_count") > 1), "DUPLICATE_ORDER_ID"),
+]
+```
+
+```python
+checked = (work.withColumn("_dq_errors", F.filter(F.array(*[F.when(test, F.lit(reason)) for test, reason in rules]), lambda x: x.isNotNull()))
+           .withColumn("_validated_at", F.lit(validated_at)))
+```
+
+```python
+display(checked.select("order_id", "_dq_errors"))
+```
+
+The rules generate an array of non-null error codes. Empty array = passed all DQ rules.
+
+## 11. Silver notebook — segregate and enrich
+
+#### Expected DQ output
+
+| order_id | _dq_errors |
+| --- | --- |
+| O1001 | [] |
+| O1002 | [] |
+| O1008 | [MISSING_CUSTOMER_ID] |
+| O1009 | [INVALID_QUANTITY] |
+| O1010 | [INVALID_UNIT_PRICE] |
+| O1011 | [INVALID_ORDER_DATE] |
+| O1012 | [INVALID_STATUS] |
+| O1013 | [DUPLICATE_ORDER_ID] (both occurrences) |
+
+#### Cells 6–7 — Segregate valid/invalid rows and transform
+
+```python
+valid = (checked.filter(F.size("_dq_errors") == 0)
+         .withColumn("order_amount", (F.col("quantity") * F.col("unit_price")).cast("decimal(22,2)"))
+         .select(*raw_cols, "order_amount", *audit_cols, "_validated_at"))
+rejected = (checked.filter(F.size("_dq_errors") > 0)
+            .select("_raw.*", *audit_cols, "_dq_errors", "_validated_at"))
+```
+
+Business transformation: Order Amount = Quantity × Unit Price. The decimal(22,2) cast keeps a fixed monetary precision.
+
+```python
+print("Valid records:", valid.count())
+print("Rejected records:", rejected.count())
+display(valid)
+```
+
+Expected: 7 valid records, 7 rejected records.
+
+| order_id | city | quantity | unit_price | order_amount |
+| --- | --- | --- | --- | --- |
+| O1001 | Bengaluru | 2 | 1000 | 2000 |
+| O1002 | Delhi | 3 | 200 | 600 |
+| O1003 | Bengaluru | 1 | 1500 | 1500 |
+| O1004 | Mumbai | 2 | 750 | 1500 |
+| O1005 | Delhi | 1 | 400 | 400 |
+| O1006 | Mumbai | 3 | 500 | 1500 |
+| O1007 | Bengaluru | 2 | 300 | 600 |
+
+The clean projection retains normalized business values and the audit columns. The rejected projection retains original business values, audit columns and DQ reasons.
+
+## 11. Silver notebook — write and reconcile
+
+#### Cells 8–9 — Save clean and rejected tables
+
+```python
+valid.write.format("delta").mode("overwrite").saveAsTable(clean_table)
+rejected.write.format("delta").mode("overwrite").saveAsTable(reject_table)
+```
+
+The original price abc remains in quarantine for investigation, instead of being replaced by null. The clean table contains only records that passed every rule.
+
+#### Cell 10 — Generate DQ summary and reconcile counts
+
+```python
+valid_count = spark.table(clean_table).count()
+rejected_count = spark.table(reject_table).count()
+assert bronze_count == valid_count + rejected_count, "DQ reconciliation failed"
+summary = (spark.createDataFrame([(run_id, bronze_count, valid_count, rejected_count)],
+            "_run_id string, bronze_rows long, valid_rows long, rejected_rows long")
+           .withColumn("dq_pass_pct", F.round(F.col("valid_rows") * 100.0 / F.col("bronze_rows"), 2))
+           .withColumn("_validated_at", F.lit(validated_at)))
+summary.write.format("delta").mode("overwrite").saveAsTable(summary_table)
+print(f"Bronze={bronze_count}, valid={valid_count}, rejected={rejected_count}")
+display(spark.table(summary_table))
+display(spark.table(reject_table))
+display(spark.table(clean_table))
+```
+
+The reconciliation equation is Bronze rows = valid rows + rejected rows. If it fails, the Silver task raises an error and Gold does not run.
 
 | bronze_rows | valid_rows | rejected_rows | dq_pass_pct |
-| ----------- | ---------- | ------------- | ----------- |
-| 14          | 7          | 7             | 50.00       |
+| --- | --- | --- | --- |
+| 14 | 7 | 7 | 50.00 |
 
-The downloadable notebook additionally verifies that Bronze belongs to the current pipeline run and uses a consistent Silver validation timestamp.
+The summary table also contains _run_id and _validated_at. The original notebook displays all three outputs: DQ summary, quarantine and clean table.
 
-# **Phase 4: Gold layer implementation**
+## Phase 4 — Gold layer implementation
 
-## **12. Notebook 03 — Gold business aggregation**
+### 12. Notebook 03 — Business aggregation
 
-**Notebook name:** `03_gold`
+Management wants completed-order sales by city and product category: total completed orders, unique customers, units sold and revenue. PENDING and CANCELLED are valid Silver records, but must not contribute to completed sales revenue.
 
-### **Business requirement**
+#### Cell 1 — Read Silver and validate current run
 
-The management team wants to analyze completed order sales based on city and product category.
+```python
+import re
+from pyspark.sql import functions as F
 
-Required metrics:
-
-- Total completed orders.
-- Total unique customers.
-- Total units sold.
-- Total sales revenue.
-
-Pending and cancelled orders are valid business records, which is why they are retained in Silver. However, they must not contribute to completed sales revenue in Gold.
-
-### **Cell 1: Read Silver data**
-
-```
-from pyspark.sql import functions as Fdbutils.widgets.text("catalog", "workspace")dbutils.widgets.text("run_id", "manual-demo")catalog = dbutils.widgets.get("catalog")run_id = dbutils.widgets.get("run_id")silver_table = f"{catalog}.silver.orders_clean"gold_table = f"{catalog}.gold.sales_summary"silver_df = spark.table(silver_table)display(silver_df)
-```
-
-### **Cell 2: Filter completed orders**
-
-```
-completed_df = silver_df.filter(    F.col("status") == "COMPLETED")display(completed_df)print("Completed orders:", completed_df.count())
+dbutils.widgets.text("catalog", "workspace")
+dbutils.widgets.text("run_id", "manual-demo")
+catalog = dbutils.widgets.get("catalog").strip()
+run_id = dbutils.widgets.get("run_id").strip()
+assert re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", catalog), "Use a simple catalog name"
+assert run_id, "run_id is required"
+clean_table = f"{catalog}.silver.orders_clean"
+summary_table = f"{catalog}.silver.orders_dq_summary"
+gold_table = f"{catalog}.gold.sales_summary"
+summary = spark.table(summary_table).collect()
+assert len(summary) == 1 and summary[0]["_run_id"] == run_id, "DQ summary does not match this run"
+silver = spark.table(clean_table)
+assert silver.count() == summary[0]["valid_rows"], "Silver count does not match DQ summary"
+assert silver.filter(~F.col("_run_id").eqNullSafe(F.lit(run_id))).count() == 0, "Silver snapshot does not match this run"
 ```
 
-Expected output:
-
-```
-Completed orders: 5
+```python
+display(silver)
 ```
 
-### **Cell 3: Aggregate business metrics**
+The Gold task checks that the DQ summary belongs to this run, that its valid row count matches Silver, and that all clean records have the matching run ID.
 
-```
-gold_df = (    completed_df    .groupBy(        "city",        "category"    )    .agg(        F.count("*").alias("total_orders"),        F.countDistinct("customer_id")        .alias("unique_customers"),        F.sum("quantity")        .alias("total_units"),        F.sum("order_amount")        .alias("total_revenue")    )    .withColumn(        "_run_id",        F.lit(run_id)    )    .withColumn(        "_gold_loaded_at",        F.current_timestamp()    ))display(gold_df)
-```
+#### Cell 2 — Filter completed orders
 
-### **Cell 4: Write into Gold Delta table**
-
-```
-(    gold_df.write    .format("delta")    .mode("overwrite")    .saveAsTable(gold_table))
+```python
+completed = silver.filter(F.col("status") == "COMPLETED")
 ```
 
-### **Cell 5: Validate Gold data**
-
-```
-display(    spark.table(gold_table)    .orderBy("city", "category"))
-```
-
-### **Expected Gold table output**
-
-| City      | Category    | Orders | Customers | Units | Revenue |
-| --------- | ----------- | ------ | --------- | ----- | ------- |
-| Bengaluru | ELECTRONICS | 2      | 1         | 3     | ₹3,500  |
-| Bengaluru | GROCERY     | 1      | 1         | 2     | ₹600    |
-| Delhi     | GROCERY     | 1      | 1         | 3     | ₹600    |
-| Mumbai    | FASHION     | 1      | 1         | 3     | ₹1,500  |
-
-Completed sales dashboard
-
-Total revenue
-
-# **₹6,200**
-
-Completed orders
-
-# **5**
-
-Units sold
-
-# **11**
-
-**Revenue by city**
-
-Bengaluru
-
-₹4,100
-
-Mumbai
-
-₹1,500
-
-Delhi
-
-₹600
-
-The downloadable Gold notebook additionally validates the current run ID, reconciles the Silver record count against the DQ summary and checks that Gold revenue matches completed Silver revenue.
-
-# **Phase 5: Create the ad hoc Databricks Workflow**
-
-## **13. Configure Lakeflow Jobs**
-
-Until now, we have developed individual notebooks. We will now orchestrate all three notebooks as a single pipeline.
-
-Databricks recommends Lakeflow Jobs for notebook orchestration, task dependencies, scheduling and triggers.&#x20;
-
-[image](https://www.google.com/s2/favicons?domain=https://docs.databricks.com\&sz=32)
-
-Databricks on AWS
-
-
-
-### **Step 1: Create a new Job**
-
-In Databricks:
-
-1. Go to **Jobs & Pipelines**.
-2. Click **Create** → **Job**.
-3. Select Notebook task.
-4. Set the job name to:
-
-```
-S3_Medallion_ELT_Pipeline
+```python
+display(completed)
+print("Completed orders:", completed.count())
 ```
 
-### **Step 2: Configure Bronze task**
+Expected: 5 completed orders.
 
-| Configuration | Value                              |
-| ------------- | ---------------------------------- |
-| Task name     | bronze_ingest                      |
-| Type          | Notebook                           |
-| Notebook      | 01_bronze                          |
-| Compute       | Serverless or supported UC compute |
-| Depends on    | None                               |
+#### Cell 3 — Aggregate business metrics
 
-Save the task.
-
-### **Step 3: Configure Silver task**
-
-Click **Add task**.
-
-| Configuration | Value         |
-| ------------- | ------------- |
-| Task name     | silver_dq     |
-| Type          | Notebook      |
-| Notebook      | 02_silver     |
-| Depends on    | bronze_ingest |
-| Run if        | All succeeded |
-
-The Silver task will execute only after Bronze completes successfully.
-
-### **Step 4: Configure Gold task**
-
-| Configuration | Value          |
-| ------------- | -------------- |
-| Task name     | gold_aggregate |
-| Type          | Notebook       |
-| Notebook      | 03_gold        |
-| Depends on    | silver_dq      |
-| Run if        | All succeeded  |
-
-### **Final Workflow DAG**
-
-Databricks uses task dependencies to determine the order of execution and whether downstream tasks should run after an upstream task fails.&#x20;
-
-[image](https://www.google.com/s2/favicons?domain=https://docs.databricks.com\&sz=32)
-
-Databricks on AWS
-
-
-
-## **14. Configure dynamic Job parameters**
-
-Open the job configuration and find the **Parameters** section.
-
-Add the following three job-level parameters.
-
-| Parameter key | Default value                           |
-| ------------- | --------------------------------------- |
-| catalog       | workspace                               |
-| s3_path       | s3://your-s3-bucket/elt-demo/orders.csv |
-| run_id        | `{{job.run_id}}`                        |
-
-The `run_id` is a Databricks dynamic value reference that resolves to the actual job execution ID.
-
-For example:
-
-```
-run_id = 583926194823
+```python
+gold = (completed.groupBy("city", "category")
+        .agg(F.count("*").alias("total_orders"),
+             F.countDistinct("customer_id").alias("unique_customers"),
+             F.sum("quantity").alias("total_units"),
+             F.sum("order_amount").alias("total_revenue"))
+        .withColumn("_run_id", F.lit(run_id))
+        .withColumn("_gold_loaded_at", F.current_timestamp()))
 ```
 
-All three notebooks will receive the same run ID automatically.
-
-Job-level parameters are automatically passed down to notebook tasks that accept key-value parameters.&#x20;
-
-[image](https://www.google.com/s2/favicons?domain=https://docs.databricks.com\&sz=32)
-
-Databricks on AWS+1
-
-
-
-### **Why use job parameters?**
-
-Tomorrow, if you receive a different CSV file, you do not need to modify the notebook code.
-
-For example:
-
-```
-s3://your-s3-bucket/elt-demo/orders_batch_02.csv
+```python
+display(gold)
 ```
 
-You can simply override the `s3_path` parameter when triggering the job.
+## 12. Gold — write, validate and report
 
-## **15. Configure ad hoc execution**
+#### Cells 4–5 — Write into Gold Delta table and reconcile
 
-Under Job settings:
-
-| Configuration           | Value               |
-| ----------------------- | ------------------- |
-| Schedule                | None                |
-| Trigger                 | None                |
-| Maximum concurrent runs | 1                   |
-| Execution               | Manual              |
-| Queueing                | Enable if available |
-
-We are limiting concurrent execution because two simultaneous runs could overwrite each other's snapshots.
-
-Do not configure a periodic or file-arrival trigger.
-
-Whenever you want to execute the pipeline, click:
-
-**Jobs & Pipelines → S3_Medallion_ELT_Pipeline → Run now**
-
-You can also use **Run now with different parameters** (or different settings) to provide another S3 path.&#x20;
-
-[image](https://www.google.com/s2/favicons?domain=https://docs.databricks.com\&sz=32)
-
-Databricks on AWS
-
-
-
-### **Expected successful execution**
-
-**S3_Medallion_ELT_Pipeline**
-
-Illustrative successful job run
-
-Succeeded
-
-**bronze_ingest**
-
-14 records ingested from S3
-
-Success
-
-**silver_dq**
-
-7 accepted, 7 quarantined
-
-Success
-
-**gold_aggregate**
-
-4 aggregated business records
-
-Success
-
-# **Phase 6: End-to-end pipeline validation**
-
-## **16. Validate using Databricks SQL**
-
-Open the SQL Editor or the provided `04_validate` notebook.
-
-### **Query 1: Check Bronze records**
-
+```python
+gold.write.format("delta").mode("overwrite").saveAsTable(gold_table)
+saved = spark.table(gold_table)
+expected = completed.agg(F.count("*").alias("orders"), F.sum("order_amount").alias("revenue")).first()
+actual = saved.agg(F.sum("total_orders").alias("orders"), F.sum("total_revenue").alias("revenue")).first()
+assert (actual["orders"] or 0) == expected["orders"], "Gold order reconciliation failed"
+assert (actual["revenue"] or 0) == (expected["revenue"] or 0), "Gold revenue reconciliation failed"
+print(f"Gold groups: {saved.count()}, completed orders: {expected['orders']}, revenue: {expected['revenue'] or 0}")
+display(saved.orderBy("city", "category"))
 ```
+
+The final checks reconcile both completed order count and revenue against the Silver table.
+
+| City | Category | Orders | Customers | Units | Revenue |
+| --- | --- | --- | --- | --- | --- |
+| Bengaluru | ELECTRONICS | 2 | 1 | 3 | ₹3,500 |
+| Bengaluru | GROCERY | 1 | 1 | 2 | ₹600 |
+| Delhi | GROCERY | 1 | 1 | 3 | ₹600 |
+| Mumbai | FASHION | 1 | 1 | 3 | ₹1,500 |
+
+![Figure 07](elt_md_assets/figure_07.png)
+
+*Figure 7. Expected completed sales dashboard and city-level revenue.*
+
+Total completed orders: 5. Total units: 11. Total completed-order revenue: ₹6,200. Unique customers is a per-city/category measure and should not be summed across groups as an overall distinct-customer count.
+
+## Phase 5 — Create the ad hoc Workflow
+
+### 13. Configure Lakeflow Jobs
+
+Orchestrate the three notebooks as one pipeline. Open Jobs & Pipelines → Create → Job. Choose a Notebook task. Set the job name to S3_Medallion_ELT_Pipeline.
+
+| Configuration | Bronze task | Silver task | Gold task |
+| --- | --- | --- | --- |
+| Task name | bronze_ingest | silver_dq | gold_aggregate |
+| Type | Notebook | Notebook | Notebook |
+| Notebook | 01_bronze | 02_silver | 03_gold |
+| Compute | Serverless / UC compute | Serverless / UC compute | Serverless / UC compute |
+| Depends on | None | bronze_ingest | silver_dq |
+| Run if | — | All succeeded | All succeeded |
+
+Save Bronze, click Add task for Silver, select its dependency and save. Repeat for Gold. Dependencies determine execution order and prevent downstream processing after failure.
+
+![Figure 08](elt_md_assets/figure_08.png)
+
+*Figure 8. Final Workflow DAG.*
+
+### 14. Configure dynamic job parameters
+
+| Parameter key | Default value |
+| --- | --- |
+| catalog | workspace |
+| s3_path | s3://your-s3-bucket/elt-demo/orders.csv |
+| run_id | {{job.run_id}} |
+
+The run_id dynamic reference resolves to the actual job execution ID (e.g. 583926194823). Job parameters propagate to notebook widgets; all three notebooks receive the same run ID. Use the actual S3 path, not the placeholder. To process a different complete snapshot, override s3_path, e.g. s3://your-s3-bucket/elt-demo/orders_batch_02.csv.
+
+## 15. Configure ad hoc execution
+
+| Configuration | Value |
+| --- | --- |
+| Schedule | None |
+| Trigger | None |
+| Maximum concurrent runs | 1 |
+| Execution | Manual |
+| Queueing | Enable if available |
+
+Limit concurrent runs because simultaneous executions could overwrite each other’s snapshots. Do not configure a periodic or file-arrival trigger.
+
+### Run the pipeline
+
+Jobs & Pipelines → S3_Medallion_ELT_Pipeline → Run now. Use Run now with different parameters/settings to provide another S3 path. Alternatively, run notebooks manually in order using identical catalog and run_id values.
+
+![Figure 09](elt_md_assets/figure_09.png)
+
+*Figure 9. Illustrative successful execution (expected, not a workspace screenshot).*
+
+### Execution checklist
+
+- Bronze: 14 records ingested from S3.
+- Silver: 7 accepted and 7 quarantined; 50% DQ pass.
+- Gold: 4 aggregate groups; 5 completed orders; 11 units; ₹6,200 revenue.
+
+Open each task’s output to inspect its logs and displayed DataFrames. If an upstream task fails, its downstream tasks are skipped under the All succeeded dependency condition.
+
+## Phase 6 — End-to-end validation
+
+### 16. Validate using Databricks SQL
+
+Open the SQL Editor or 04_validate notebook. Change workspace to your chosen catalog if needed.
+
+#### Query 1 — Bronze records
+
+```sql
 SELECT *
 FROM workspace.bronze.orders_raw;
 ```
 
-### **Query 2: Check Silver clean records**
+#### Query 2 — Silver clean records
 
-```
+```sql
 SELECT *
 FROM workspace.silver.orders_clean;
 ```
 
-### **Query 3: Check invalid records and rejection reasons**
+#### Query 3 — Invalid rows and rejection reasons
 
-```
+```sql
 SELECT
     order_id,
     customer_id,
@@ -790,9 +686,9 @@ SELECT
 FROM workspace.silver.orders_rejected;
 ```
 
-### **Query 4: Generate DQ failure report**
+#### Query 4 — DQ failure report
 
-```
+```sql
 SELECT
     error_reason,
     COUNT(*) AS failed_records
@@ -804,50 +700,30 @@ GROUP BY error_reason
 ORDER BY failed_records DESC;
 ```
 
-**Data quality failure report**
+![Figure 10](elt_md_assets/figure_10.png)
 
-Duplicate order ID
+*Figure 10. Counts of failed rules (a row may have multiple errors).*
 
-2
+## 16. SQL validation — metrics and history
 
-Missing customer ID
+#### Query 5 — DQ summary
 
-1
-
-Invalid quantity
-
-1
-
-Invalid unit price
-
-1
-
-Invalid order date
-
-1
-
-Invalid status
-
-1
-
-### **Query 5: Check DQ summary**
-
-```
+```sql
 SELECT *
 FROM workspace.silver.orders_dq_summary;
 ```
 
-### **Query 6: Check Gold sales**
+#### Query 6 — Gold sales
 
-```
+```sql
 SELECT *
 FROM workspace.gold.sales_summary
 ORDER BY total_revenue DESC;
 ```
 
-### **Query 7: Generate business KPI report**
+#### Query 7 — Business KPI report
 
-```
+```sql
 SELECT
     SUM(total_orders) AS completed_orders,
     SUM(total_units) AS units_sold,
@@ -855,110 +731,95 @@ SELECT
 FROM workspace.gold.sales_summary;
 ```
 
-Expected result:
-
 | completed_orders | units_sold | total_revenue |
-| ---------------- | ---------- | ------------- |
-| 5                | 11         | 6200.00       |
+| --- | --- | --- |
+| 5 | 11 | 6200.00 |
 
-### **Query 8: Check Delta transaction history**
+#### Query 8 — Delta transaction history
 
-```
+```sql
 DESCRIBE HISTORY workspace.bronze.orders_raw;
-```
 
-```
 DESCRIBE HISTORY workspace.silver.orders_clean;
-```
 
-```
 DESCRIBE HISTORY workspace.gold.sales_summary;
 ```
 
-Run the job multiple times and observe how new Delta table versions are generated.
+Run the job multiple times and observe new Delta versions.
 
-# **Phase 7: Failure handling and testing**
+#### Additional queries from the imported 04_validate.sql notebook
 
-## **17. Hands-on testing scenarios**
+```sql
+SELECT order_id, explode(_dq_errors) AS reason
+FROM workspace.silver.orders_rejected ORDER BY order_id;
 
-Perform these scenarios to understand how the pipeline behaves under different conditions.
-
-| Test scenario                       | Expected behavior                                           |
-| ----------------------------------- | ----------------------------------------------------------- |
-| Execute with original CSV           | Pipeline succeeds                                           |
-| Execute the same CSV again          | No duplicate accumulation                                   |
-| Add a valid new order to CSV        | Order appears in Bronze and Silver                          |
-| Add a negative quantity             | Record goes to quarantine                                   |
-| Add an invalid price                | Record goes to quarantine                                   |
-| Add an invalid order date           | Record goes to quarantine                                   |
-| Change S3 path to nonexistent file  | Bronze fails; Silver and Gold are skipped                   |
-| Supply an empty source              | Bronze fails before overwriting existing data               |
-| All source records fail business DQ | Records are quarantined; Silver clean and Gold become empty |
-| Upstream task fails                 | Dependent tasks are skipped                                 |
-
-## **18. Practical lab: Correct rejected records and reprocess**
-
-Suppose the source-system team corrects the following record:
-
-Before:
-
+SELECT city, category, total_orders, unique_customers,
+       total_units, total_revenue
+FROM workspace.gold.sales_summary ORDER BY city, category;
 ```
+
+## Phase 7 — Failure handling and testing
+
+### 17. Hands-on testing scenarios
+
+| Test scenario | Expected behavior |
+| --- | --- |
+| Original CSV | Pipeline succeeds |
+| Execute same CSV again | No duplicate accumulation |
+| Add a valid order | Appears in Bronze and Silver |
+| Negative quantity | Quarantine |
+| Invalid price | Quarantine |
+| Invalid order date | Quarantine |
+| Nonexistent S3 path | Bronze fails; downstream skipped |
+| Empty source | Bronze fails before overwriting existing data |
+| All records fail business DQ | Quarantine contains all records; Silver and Gold empty |
+| Upstream task fails | Dependent tasks skipped |
+
+### 18. Correct rejected records and reprocess
+
+Source-system team corrects O1009. Before:
+
+```csv
 O1009,C008,2026-12-04,Mumbai,fashion,-2,500,completed
 ```
 
 After:
 
-```
+```csv
 O1009,C008,2026-12-04,Mumbai,fashion,2,500,completed
 ```
 
-Upload the complete corrected CSV snapshot to S3, then execute the job again.
+Upload the complete corrected CSV snapshot, not only the corrected row. Run the job again.
 
-**Before correction**
+![Figure 11](elt_md_assets/figure_11.png)
 
-Valid records
+*Figure 11. DQ and revenue before and after correcting O1009.*
 
-# **7**
+This demonstrates detection, source-team coordination, correction and reprocessing.
 
-Rejected records
+## 19. Optional DQ failure threshold
 
-# **7**
+The default pipeline quarantines invalid data and continues with valid records. Some businesses require a job failure when the rejected percentage exceeds a limit. Add the following after the Silver summary is written.
 
-Gold revenue
+```python
+failure_threshold = 20.0
 
-# **₹6,200**
+failure_percentage = (
+    rejected_count / bronze_count
+) * 100
 
-**After correction**
+if failure_percentage > failure_threshold:
+    raise RuntimeError(
+        f"DQ threshold exceeded. "
+        f"Failure percentage: {failure_percentage}%"
+    )
 
-Valid records
-
-# **8**
-
-Rejected records
-
-# **6**
-
-Gold revenue
-
-# **₹7,200**
-
-This demonstrates how a data engineer can identify bad data, coordinate with the source-system team, correct the source and reprocess the pipeline.
-
-## **19. Optional: Fail the pipeline based on DQ threshold**
-
-Currently, the pipeline quarantines invalid records and continues processing valid records.
-
-In an enterprise environment, sometimes the business requires the entire pipeline to fail when too many records are invalid.
-
-Add the following code at the end of the Silver notebook, after saving the DQ results.
-
-```
-failure_threshold = 20.0failure_percentage = (    rejected_count / bronze_count) * 100if failure_percentage > failure_threshold:    raise RuntimeError(        f"DQ threshold exceeded. "        f"Failure percentage: {failure_percentage}%"    )print("Data Quality threshold passed")
+print("Data Quality threshold passed")
 ```
 
-With the original dataset:
+#### Expected result for original CSV
 
-```
+```text
 Allowed failure threshold: 20%
 Actual failure percentage: 50%
 
@@ -966,58 +827,258 @@ RuntimeError: DQ threshold exceeded.
 Failure percentage: 50.0%
 ```
 
-In this case, the Gold task will not execute.
+The Gold task does not execute because the Silver task fails. The DQ summary and rejected rows remain available. This threshold is not enabled by default so the initial demonstration succeeds.
 
-This threshold is intentionally not enabled in the downloadable notebooks so that the original demonstration can complete successfully.
+### 20. Production-ready extensions
 
-# **20. How to make this pipeline production-ready**
+| Requirement | Production implementation |
+| --- | --- |
+| Incremental ingestion | COPY INTO or Auto Loader |
+| Insert and update records | Delta MERGE INTO |
+| Duplicate file prevention | File ingestion control table |
+| Dynamic source configurations | Metadata-driven framework |
+| Configurable DQ rules | DQ rules configuration table |
+| Execution history | Append-only audit table |
+| Error notification | Lakeflow Job notifications |
+| Rejected-record reprocessing | Dedicated quarantine reprocessing job |
+| Data lineage | Unity Catalog |
+| Optimization | Liquid clustering and predictive optimization where supported |
+| Security | Unity Catalog privileges and service principals |
+| Environment management | DEV, QA and PROD catalogs |
+| Deployment | Databricks Declarative Automation Bundles |
 
-The current lab demonstrates the complete ELT lifecycle. In a production environment, we would introduce the following additional components.
+## 21. Final pipeline summary
 
-| Requirement                   | Production implementation                                     |
-| ----------------------------- | ------------------------------------------------------------- |
-| Incremental ingestion         | COPY INTO or Auto Loader                                      |
-| Insert and update records     | Delta MERGE INTO                                              |
-| Duplicate file prevention     | File ingestion control table                                  |
-| Dynamic source configurations | Metadata-driven framework                                     |
-| Configurable DQ rules         | DQ rules configuration table                                  |
-| Pipeline execution history    | Append-only audit table                                       |
-| Error notification            | Lakeflow Job notifications                                    |
-| Failed-record reprocessing    | Dedicated quarantine reprocessing job                         |
-| Data lineage                  | Unity Catalog                                                 |
-| Data optimization             | Liquid clustering and predictive optimization where supported |
-| Security                      | Unity Catalog privileges and service principals               |
-| Environment management        | DEV, QA and PROD catalogs                                     |
-| Deployment                    | Databricks Declarative Automation Bundles                     |
+![Figure 12](elt_md_assets/figure_12.png)
 
-### **Important implementation decisions and limitations**
+*Figure 12. End-to-end record reconciliation and business results.*
 
-The provided pipeline uses dedicated managed Delta tables and a full-refresh strategy. It does not accumulate historical batches. The DQ summary also represents the latest processed snapshot rather than a permanent execution history.
+### Implementation decisions and limitations
 
-Each Delta table write is transactional individually, but the entire multi-table workflow is not one atomic transaction. If an intermediate task fails, different layers may temporarily represent different runs. Production consumers should check the successful publication status before consuming the refreshed data.
+The pipeline uses dedicated managed Delta tables and full-refresh overwrite. It does not accumulate historical batches. The DQ summary is the latest snapshot, not a permanent history. Each table write is individually transactional; the multi-table workflow is not one atomic transaction. A failed intermediate task may leave mixed-run layers; consumers should check successful publication status before using the refreshed data. Keep the source file immutable while the job runs.
 
-I have verified the Python notebook syntax, sample dataset, expected DQ results and Gold revenue calculations locally. I have not executed the notebooks inside your actual Databricks workspace, so the remaining environment-specific requirements are your catalog permissions, compute availability and existing S3 connectivity.
+The Python source syntax, sample records, expected DQ outcomes and Gold revenue were verified locally in the original lab. No execution in your actual Databricks workspace was performed; catalog permissions, compute availability and existing S3 connectivity are environment-specific.
 
-## **21. Final pipeline summary**
+### What you have implemented
 
-S3 data ingestion
+S3 ingestion • Audit column generation • Medallion architecture • Nine DQ rules • Rejected-record handling • Business transformations • Data reconciliation • Ad hoc orchestration • Parameterized notebooks • Repeatable snapshot loads.
 
-Audit column generation
+### Documentation references
 
-Medallion architecture
+Databricks AWS documentation: https://docs.databricks.com/aws/en/ — Unity Catalog external locations and permissions, file metadata column, try_cast, Lakeflow Jobs task dependencies, job parameters and dynamic value references.
 
-9 data quality rules
+All diagrams and dashboard visuals in this guide are recreated from the original response; they represent the expected lab results, not actual Databricks UI screenshots.
 
-Rejected-record handling
+## Appendix A — Complete original notebook source
 
-Business transformations
+The source below is reproduced verbatim, including Databricks notebook headers and cell separators. The teaching cells above include optional display statements. Use either approach, not both in the same run. Replace the S3 and catalog placeholders before execution.
 
-Data reconciliation
+### `01_bronze.py`
 
-Ad hoc orchestration
+```python
+# Databricks notebook source
+# MAGIC %md
+# MAGIC # Bronze: extract S3 CSV and load raw Delta snapshot
 
-Parameterized notebooks
+# COMMAND ----------
+import re
+from pyspark.sql import functions as F
 
-Repeatable snapshot loads
+dbutils.widgets.text("catalog", "workspace")
+dbutils.widgets.text("s3_path", "s3://YOUR-BUCKET/elt-demo/orders.csv")
+dbutils.widgets.text("run_id", "manual-demo")
+catalog = dbutils.widgets.get("catalog").strip()
+s3_path = dbutils.widgets.get("s3_path").strip()
+run_id = dbutils.widgets.get("run_id").strip()
+assert re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", catalog), "Use a simple catalog name"
+assert s3_path.startswith("s3://") and "YOUR-BUCKET" not in s3_path, "Set a real S3 path"
+assert run_id, "run_id is required"
+for layer in ["bronze", "silver", "gold"]:
+    spark.sql(f"CREATE SCHEMA IF NOT EXISTS `{catalog}`.`{layer}`")
+bronze_table = f"{catalog}.bronze.orders_raw"
 
-**Download the complete ready-to-execute Databricks ELT project⁠**
+# COMMAND ----------
+expected = ["order_id", "customer_id", "order_date", "city", "category", "quantity", "unit_price", "status"]
+raw = (spark.read.option("header", "true")
+       .option("inferSchema", "false")
+       .option("mode", "FAILFAST")
+       .csv(s3_path))
+assert raw.columns == expected, f"Unexpected CSV header: {raw.columns}"
+assert raw.limit(1).count() > 0, "Empty source; refusing to overwrite Bronze"
+bronze = raw.select("*", F.col("_metadata.file_path").alias("_source_file"))
+bronze = (bronze.withColumn("_source_system", F.lit("AWS_S3"))
+          .withColumn("_run_id", F.lit(run_id))
+          .withColumn("_ingested_at", F.current_timestamp()))
+
+# COMMAND ----------
+# Full snapshot overwrite: use dedicated demo tables only.
+bronze.write.format("delta").mode("overwrite").saveAsTable(bronze_table)
+saved = spark.table(bronze_table)
+print(f"Bronze rows: {saved.count()}, run_id: {run_id}")
+display(saved)
+```
+
+### `02_silver.py`
+
+```python
+# Databricks notebook source
+# MAGIC %md
+# MAGIC # Silver: validate, quarantine, standardize and enrich
+
+# COMMAND ----------
+import re
+from datetime import datetime, timezone
+from pyspark.sql import functions as F, Window
+
+dbutils.widgets.text("catalog", "workspace")
+dbutils.widgets.text("run_id", "manual-demo")
+catalog = dbutils.widgets.get("catalog").strip()
+run_id = dbutils.widgets.get("run_id").strip()
+assert re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", catalog), "Use a simple catalog name"
+assert run_id, "run_id is required"
+bronze_table = f"{catalog}.bronze.orders_raw"
+clean_table = f"{catalog}.silver.orders_clean"
+reject_table = f"{catalog}.silver.orders_rejected"
+summary_table = f"{catalog}.silver.orders_dq_summary"
+raw_cols = ["order_id", "customer_id", "order_date", "city", "category", "quantity", "unit_price", "status"]
+audit_cols = ["_source_file", "_source_system", "_run_id", "_ingested_at"]
+bronze = spark.table(bronze_table)
+bronze_count = bronze.count()
+assert bronze_count > 0 and bronze.filter(~F.col("_run_id").eqNullSafe(F.lit(run_id))).count() == 0, "Bronze snapshot does not match this run"
+validated_at = datetime.now(timezone.utc)
+
+# COMMAND ----------
+# Keep the unmodified business values for the rejected-record table.
+work = bronze.withColumn("_raw", F.struct(*raw_cols))
+work = (work.withColumn("order_id", F.upper(F.trim("order_id")))
+        .withColumn("customer_id", F.upper(F.trim("customer_id")))
+        .withColumn("city", F.initcap(F.trim("city")))
+        .withColumn("category", F.upper(F.trim("category")))
+        .withColumn("status", F.upper(F.trim("status")))
+        .withColumn("order_date", F.expr("try_cast(trim(order_date) AS DATE)"))
+        .withColumn("quantity", F.expr("try_cast(trim(quantity) AS INT)"))
+        .withColumn("unit_price", F.expr("try_cast(trim(unit_price) AS DECIMAL(12,2))")))
+work = work.withColumn("_duplicate_count", F.count("*").over(Window.partitionBy("order_id")))
+
+def missing(name):
+    return F.col(name).isNull() | (F.trim(F.col(name)) == "")
+
+# COMMAND ----------
+rules = [
+    (missing("order_id"), "MISSING_ORDER_ID"),
+    (missing("customer_id"), "MISSING_CUSTOMER_ID"),
+    (F.col("order_date").isNull(), "INVALID_ORDER_DATE"),
+    (missing("city"), "MISSING_CITY"),
+    (missing("category"), "MISSING_CATEGORY"),
+    (F.col("quantity").isNull() | (F.col("quantity") <= 0), "INVALID_QUANTITY"),
+    (F.col("unit_price").isNull() | (F.col("unit_price") <= 0), "INVALID_UNIT_PRICE"),
+    (missing("status") | ~F.col("status").isin("COMPLETED", "PENDING", "CANCELLED"), "INVALID_STATUS"),
+    (~missing("order_id") & (F.col("_duplicate_count") > 1), "DUPLICATE_ORDER_ID"),
+]
+checked = (work.withColumn("_dq_errors", F.filter(F.array(*[F.when(test, F.lit(reason)) for test, reason in rules]), lambda x: x.isNotNull()))
+           .withColumn("_validated_at", F.lit(validated_at)))
+valid = (checked.filter(F.size("_dq_errors") == 0)
+         .withColumn("order_amount", (F.col("quantity") * F.col("unit_price")).cast("decimal(22,2)"))
+         .select(*raw_cols, "order_amount", *audit_cols, "_validated_at"))
+rejected = (checked.filter(F.size("_dq_errors") > 0)
+            .select("_raw.*", *audit_cols, "_dq_errors", "_validated_at"))
+
+# COMMAND ----------
+valid.write.format("delta").mode("overwrite").saveAsTable(clean_table)
+rejected.write.format("delta").mode("overwrite").saveAsTable(reject_table)
+valid_count = spark.table(clean_table).count()
+rejected_count = spark.table(reject_table).count()
+assert bronze_count == valid_count + rejected_count, "DQ reconciliation failed"
+summary = (spark.createDataFrame([(run_id, bronze_count, valid_count, rejected_count)],
+            "_run_id string, bronze_rows long, valid_rows long, rejected_rows long")
+           .withColumn("dq_pass_pct", F.round(F.col("valid_rows") * 100.0 / F.col("bronze_rows"), 2))
+           .withColumn("_validated_at", F.lit(validated_at)))
+summary.write.format("delta").mode("overwrite").saveAsTable(summary_table)
+print(f"Bronze={bronze_count}, valid={valid_count}, rejected={rejected_count}")
+display(spark.table(summary_table))
+display(spark.table(reject_table))
+display(spark.table(clean_table))
+```
+
+### `03_gold.py`
+
+```python
+# Databricks notebook source
+# MAGIC %md
+# MAGIC # Gold: completed-order sales summary by city and category
+
+# COMMAND ----------
+import re
+from pyspark.sql import functions as F
+
+dbutils.widgets.text("catalog", "workspace")
+dbutils.widgets.text("run_id", "manual-demo")
+catalog = dbutils.widgets.get("catalog").strip()
+run_id = dbutils.widgets.get("run_id").strip()
+assert re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", catalog), "Use a simple catalog name"
+assert run_id, "run_id is required"
+clean_table = f"{catalog}.silver.orders_clean"
+summary_table = f"{catalog}.silver.orders_dq_summary"
+gold_table = f"{catalog}.gold.sales_summary"
+summary = spark.table(summary_table).collect()
+assert len(summary) == 1 and summary[0]["_run_id"] == run_id, "DQ summary does not match this run"
+silver = spark.table(clean_table)
+assert silver.count() == summary[0]["valid_rows"], "Silver count does not match DQ summary"
+assert silver.filter(~F.col("_run_id").eqNullSafe(F.lit(run_id))).count() == 0, "Silver snapshot does not match this run"
+
+# COMMAND ----------
+completed = silver.filter(F.col("status") == "COMPLETED")
+gold = (completed.groupBy("city", "category")
+        .agg(F.count("*").alias("total_orders"),
+             F.countDistinct("customer_id").alias("unique_customers"),
+             F.sum("quantity").alias("total_units"),
+             F.sum("order_amount").alias("total_revenue"))
+        .withColumn("_run_id", F.lit(run_id))
+        .withColumn("_gold_loaded_at", F.current_timestamp()))
+
+# COMMAND ----------
+gold.write.format("delta").mode("overwrite").saveAsTable(gold_table)
+saved = spark.table(gold_table)
+expected = completed.agg(F.count("*").alias("orders"), F.sum("order_amount").alias("revenue")).first()
+actual = saved.agg(F.sum("total_orders").alias("orders"), F.sum("total_revenue").alias("revenue")).first()
+assert (actual["orders"] or 0) == expected["orders"], "Gold order reconciliation failed"
+assert (actual["revenue"] or 0) == (expected["revenue"] or 0), "Gold revenue reconciliation failed"
+print(f"Gold groups: {saved.count()}, completed orders: {expected['orders']}, revenue: {expected['revenue'] or 0}")
+display(saved.orderBy("city", "category"))
+```
+
+### `04_validate.sql`
+
+```sql
+-- Databricks notebook source
+-- MAGIC %md
+-- MAGIC # Validate the demo. Change workspace to your catalog if needed.
+
+-- COMMAND ----------
+SELECT * FROM workspace.silver.orders_dq_summary;
+
+-- COMMAND ----------
+SELECT order_id, explode(_dq_errors) AS reason FROM workspace.silver.orders_rejected ORDER BY order_id;
+
+-- COMMAND ----------
+SELECT city, category, total_orders, unique_customers, total_units, total_revenue FROM workspace.gold.sales_summary ORDER BY city, category;
+
+-- COMMAND ----------
+SELECT sum(total_orders) AS completed_orders, sum(total_units) AS total_units, sum(total_revenue) AS total_revenue FROM workspace.gold.sales_summary;
+
+-- COMMAND ----------
+DESCRIBE HISTORY workspace.bronze.orders_raw;
+```
+
+## Appendix B — Original project README
+
+# S3 → Bronze → Silver → Gold (Databricks)
+
+1. Upload orders.csv to your configured S3 path (e.g. s3://your-bucket/elt-demo/orders.csv).
+2. Use a writable Unity Catalog catalog (workspace is the example); grant the job identity READ FILES on the external location and catalog/schema/table permissions. Use a dedicated lab catalog; these notebooks overwrite the named tables.
+3. Import 01_bronze.py, 02_silver.py, 03_gold.py, and optionally 04_validate.sql as source notebooks into a workspace folder.
+4. Create a Lakeflow Job with three Notebook tasks: bronze_ingest → silver_dq → gold_aggregate. Use supported Unity Catalog compute; no schedule or trigger. Set maximum concurrent runs to 1.
+5. Set job parameters catalog=workspace (or your catalog), s3_path=s3://your-bucket/elt-demo/orders.csv, run_id={{job.run_id}}. Job parameters propagate to notebook widgets. Click Run now. Alternatively, run the notebooks manually in order, using matching catalog and run_id values and the actual s3_path in Bronze.
+6. Run 04_validate.sql (change workspace if required). Expect 14 Bronze rows, 7 accepted, 7 rejected, 50% DQ pass, 5 completed orders, 11 units, 6200.00 total revenue, 4 Gold groups.
+
+Policy: this is a full snapshot refresh, not incremental ingestion. Both copies of a duplicate order are quarantined. Structural CSV parsing failures may stop the run; business-rule failures are quarantined. Pending and cancelled orders are valid Silver records but excluded from completed revenue. No cross-table atomicity: inspect job success before consuming new snapshots; a failed run can leave mixed layer versions. The DQ summary is a current-run snapshot, not a historical audit ledger. Source files should be immutable while the job runs. A new file replaces the previous dataset. No Databricks workspace execution was performed here.
